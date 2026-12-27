@@ -87,7 +87,7 @@ def main(url: str, token: str) -> None:
     checks = {
         "list_models": ({}, "sqlmesh_example.full_model"),
         "get_config": ({}, "duckdb"),
-        "server_info": ({}, "\"read_only\": true"),
+        "server_info": ({}, "\"read_only\":true"),
         "resolve_model_table": (
             {"model_name": "sqlmesh_example.full_model"},
             "\"environment_exists\"",
@@ -108,7 +108,9 @@ def main(url: str, token: str) -> None:
         result = response["result"]
         text = json.dumps(result)
         assert not result.get("isError"), f"{tool} failed: {text[:500]}"
-        assert expected in text.replace("\\\"", "\""), f"{tool} missing {expected!r}: {text[:500]}"
+        # JSON spacing varies between MCP SDK versions, so compare without it.
+        compact = text.replace("\\\"", "\"").replace(" ", "")
+        assert expected in compact, f"{tool} missing {expected!r}: {text[:500]}"
         print(f"ok  {tool}")
 
 
