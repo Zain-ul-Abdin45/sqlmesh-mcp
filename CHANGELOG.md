@@ -3,6 +3,26 @@
 All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.0] - Unreleased
+
+### Added
+
+- `model_freshness` returns `has_gaps`, `gap_count`, and `gaps`, the
+  unprocessed periods between `processed_from` and `processed_until`.
+  `has_gaps` is null when nothing has been processed.
+- `list_missing_intervals` lists what an environment has not processed yet,
+  per model, without running anything.
+- `evaluate_model` runs a model's current query, including unplanned changes,
+  and returns a sample without saving it.
+- `lint_models` returns violations of the project's configured linter rules.
+- Dependabot checks Python, GitHub Actions, and Docker dependencies weekly.
+
+### Security
+
+- `evaluate_model` uses the same row cap, masking, and audit log as
+  `fetch_model_data`. It refuses models that are not SQL or that have pre- or
+  post-statements, and does not pass raw warehouse errors to the client.
+
 ## [0.4.0] - 2026-12-27
 
 ### Added

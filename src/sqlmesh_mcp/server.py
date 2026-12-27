@@ -31,6 +31,8 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
 from sqlmesh.core.lineage import column_dependencies
+from sqlmesh.core.snapshot.definition import merge_intervals
+from sqlmesh.utils.date import now_timestamp, yesterday_ds
 from sqlmesh.utils.errors import SQLMeshError
 
 from .context import ProjectNotConfiguredError, get_context
@@ -250,6 +252,18 @@ def _preview_columns(model: Any, columns: list[str] | None) -> list[str]:
     if unknown:
         raise ToolError(f"Unknown preview columns for {model.name}: {', '.join(unknown)}")
     return requested
+
+
+def _check_preview(limit: int, mask_sensitive: bool) -> None:
+    maximum = _max_rows()
+    if limit < 1 or limit > maximum:
+        raise ToolError(f"limit must be between 1 and {maximum}.")
+    if not mask_sensitive and os.environ.get("SQLMESH_ALLOW_UNMASKED_PREVIEW", "").lower() not in (
+        "1",
+        "true",
+        "yes",
+    ):
+        raise ToolError("Unmasked previews require SQLMESH_ALLOW_UNMASKED_PREVIEW=true.")
 
 
 def _mask_preview_rows(rows: list[dict], columns: list[str], enabled: bool) -> list[dict]:
@@ -583,8 +597,19 @@ def resolve_model_table(model_name: str, environment: str = "prod") -> dict:
     return result
 
 
+# A long history can have hundreds of holes; cap what goes into one response.
+MAX_REPORTED_RANGES = 50
+
+
 def _iso_from_millis(value: int) -> str:
     return datetime.datetime.fromtimestamp(value / 1000, tz=datetime.timezone.utc).isoformat()
+
+
+def _format_ranges(ranges: list[tuple[int, int]]) -> list[dict]:
+    return [
+        {"from": _iso_from_millis(start), "until": _iso_from_millis(end)}
+        for start, end in ranges[:MAX_REPORTED_RANGES]
+    ]
 
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=True))
@@ -595,7 +620,11 @@ def model_freshness(model_name: str, environment: str = "prod") -> dict:
     This reads SQLMesh's interval state, not the table data.
     `processed_until` is the exclusive end of the latest processed interval,
     so `latest_processed_date` (one millisecond earlier) is the last date with
-    processed data.
+    processed data. `has_gaps` is true when unprocessed periods exist between
+    `processed_from` and `processed_until`, and null when nothing is processed.
+    `gaps` lists those periods (`until` is exclusive), up to 50, and `gap_count`
+    is the full number. Periods before `processed_from` or after
+    `processed_until` are not gaps; use list_missing_intervals for those.
     """
     _check_environment(environment)
     ctx = get_context()
@@ -620,6 +649,9 @@ def model_freshness(model_name: str, environment: str = "prod") -> dict:
         "processed_until": None,
         "latest_processed_date": None,
         "interval_count": 0,
+        "has_gaps": None,
+        "gap_count": 0,
+        "gaps": [],
     }
     _env, table_info = _deployed_snapshot(ctx, model, environment)
     if table_info is None:
@@ -631,6 +663,12 @@ def model_freshness(model_name: str, environment: str = "prod") -> dict:
     result["deployed"] = True
     result["interval_count"] = len(intervals)
     if intervals:
+        # Touching or overlapping intervals merge, so any boundary left is a gap.
+        merged = merge_intervals(intervals)
+        gaps = [(left[1], right[0]) for left, right in zip(merged, merged[1:])]
+        result["has_gaps"] = bool(gaps)
+        result["gap_count"] = len(gaps)
+        result["gaps"] = _format_ranges(gaps)
         start = min(interval_start for interval_start, _ in intervals)
         end = max(interval_end for _, interval_end in intervals)
         result["processed_from"] = _iso_from_millis(start)
@@ -641,6 +679,82 @@ def model_freshness(model_name: str, environment: str = "prod") -> dict:
             .isoformat()
         )
     return result
+
+
+@server.tool(annotations=ToolAnnotations(read_only_hint=True))
+@_translate_errors
+def list_missing_intervals(
+    environment: str = "prod",
+    model_name: str | None = None,
+    start: str | None = None,
+    end: str | None = None,
+) -> dict:
+    """List intervals an environment has not processed yet, without running anything.
+
+    Only models with something missing are returned. `interval_count` counts
+    individual intervals; `ranges` merges adjacent ones (`until` is exclusive),
+    up to 50 per model, and `range_count` is the full number. Signals are not
+    evaluated, so an interval listed here may still be waiting on one.
+    """
+    _check_environment(environment)
+    ctx = get_context()
+    fqn = ctx.get_model(model_name, raise_if_missing=True).fqn if model_name else None
+    # Filter here rather than with select_models, which also pulls in upstream models.
+    checked = ctx.check_intervals(
+        environment, no_signals=True, select_models=[], start=start, end=end
+    )
+    if fqn is not None and all(snapshot.name != fqn for snapshot in checked):
+        raise ToolError(f"Model {model_name!r} is not deployed in environment {environment!r}.")
+    models = []
+    for snapshot, missing in checked.items():
+        if not missing.intervals or (fqn is not None and snapshot.name != fqn):
+            continue
+        ranges = merge_intervals(missing.intervals)
+        models.append(
+            {
+                "model": snapshot.node.name,
+                "interval_count": len(missing.intervals),
+                "range_count": len(ranges),
+                "ranges": _format_ranges(ranges),
+            }
+        )
+    return {
+        "environment": environment,
+        "up_to_date": not models,
+        "models": sorted(models, key=lambda entry: entry["model"]),
+    }
+
+
+@server.tool(annotations=ToolAnnotations(read_only_hint=True))
+@_translate_errors
+def lint_models(model_name: str | None = None) -> dict:
+    """Run the project's configured SQLMesh linter rules and return violations.
+
+    `passed` is false only for error-level violations; warnings are listed too.
+    When `linter_enabled` is false nothing was checked and `passed` is null.
+    """
+    ctx = get_context()
+    fqn = ctx.get_model(model_name, raise_if_missing=True).fqn if model_name else None
+    if not ctx.config.linter.enabled:
+        return {"linter_enabled": False, "passed": None, "violations": []}
+    # Lint everything and filter: naming models can make SQLMesh reload the
+    # shared cached context with only those models in it.
+    violations = [
+        {
+            "model": violation.model.name,
+            "rule": violation.rule.name,
+            "level": violation.violation_type,
+            "message": violation.violation_msg,
+            "path": _node_path(violation.model),
+        }
+        for violation in ctx.lint_models(raise_on_error=False)
+        if fqn is None or violation.model.fqn == fqn
+    ]
+    return {
+        "linter_enabled": True,
+        "passed": all(violation["level"] != "error" for violation in violations),
+        "violations": sorted(violations, key=lambda entry: (entry["model"], entry["rule"])),
+    }
 
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=True))
@@ -667,17 +781,7 @@ def fetch_model_data(
     mask_sensitive: bool = True,
 ) -> dict:
     """Fetch a bounded, optionally column-filtered preview of model data."""
-    maximum = _max_rows()
-    if limit < 1 or limit > maximum:
-        raise ToolError(f"limit must be between 1 and {maximum}.")
-    if not mask_sensitive and os.environ.get("SQLMESH_ALLOW_UNMASKED_PREVIEW", "").lower() not in (
-        "1",
-        "true",
-        "yes",
-    ):
-        raise ToolError(
-            "Unmasked previews require SQLMESH_ALLOW_UNMASKED_PREVIEW=true."
-        )
+    _check_preview(limit, mask_sensitive)
     ctx = get_context()
     model = ctx.get_model(model_name, raise_if_missing=True)
     selected_columns = _preview_columns(model, columns)
@@ -694,6 +798,70 @@ def fetch_model_data(
     )
     return {
         "model": model.name,
+        "limit": limit,
+        "columns": selected_columns,
+        "masked": mask_sensitive,
+        "rows": rows,
+    }
+
+
+@server.tool(annotations=ToolAnnotations(read_only_hint=True))
+@_translate_errors
+def evaluate_model(
+    model_name: str,
+    start: str | None = None,
+    end: str | None = None,
+    execution_time: str | None = None,
+    limit: int = 20,
+    columns: list[str] | None = None,
+    mask_sensitive: bool = True,
+) -> dict:
+    """Run a model's current query and return a bounded sample, without saving anything.
+
+    Unlike fetch_model_data, this shows what the project files would produce
+    now, including changes that have not been planned. The date range defaults
+    to yesterday. The row limit bounds the result, not what the warehouse
+    scans, so keep the range narrow on large models. Only SQL models without
+    pre- or post-statements are supported, because those could have side effects.
+    """
+    _check_preview(limit, mask_sensitive)
+    ctx = get_context()
+    model = ctx.get_model(model_name, raise_if_missing=True)
+    if not model.is_sql:
+        raise ToolError(f"{model.name} is not a SQL model, so it cannot be evaluated safely.")
+    if model.pre_statements or model.post_statements:
+        raise ToolError(
+            f"{model.name} has pre- or post-statements, which could have side effects, "
+            "so it cannot be evaluated."
+        )
+    selected_columns = _preview_columns(model, columns)
+    start = start or end or yesterday_ds()
+    end = end or start
+    execution_time = execution_time or now_timestamp()
+    try:
+        frame = ctx.evaluate(
+            model, start=start, end=end, execution_time=execution_time, limit=limit
+        )
+    except (SQLMeshError, ValueError):
+        raise
+    except Exception as e:
+        # Engine errors vary by warehouse and can quote connection details.
+        raise ToolError(
+            f"The warehouse could not evaluate {model.name} ({type(e).__name__}). "
+            "Check that its upstream models have been applied."
+        ) from e
+    frame = frame[selected_columns].astype(object)
+    frame = frame.where(frame.notna(), None)
+    rows = _mask_preview_rows(frame.to_dict(orient="records"), selected_columns, mask_sensitive)
+    _record_audit(
+        "evaluate",
+        model_name,
+        {"row_count": len(rows), "columns": selected_columns, "masked": mask_sensitive},
+    )
+    return {
+        "model": model.name,
+        "start": start,
+        "end": end,
         "limit": limit,
         "columns": selected_columns,
         "masked": mask_sensitive,

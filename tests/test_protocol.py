@@ -30,9 +30,9 @@ DEMO_PROJECT = Path(__file__).parent.parent / "examples" / "demo_project"
 
 
 @asynccontextmanager
-async def open_session():
+async def open_session(project: Path = DEMO_PROJECT):
     env = os.environ.copy()
-    env["SQLMESH_PROJECT_PATH"] = str(DEMO_PROJECT)
+    env["SQLMESH_PROJECT_PATH"] = str(project)
     params = StdioServerParameters(
         command=sys.executable, args=["-m", "sqlmesh_mcp.server"], env=env
     )
@@ -42,7 +42,7 @@ async def open_session():
             yield session
 
 
-async def test_lists_all_thirty_three_tools():
+async def test_lists_all_thirty_six_tools():
     async with open_session() as session:
         tools = await session.list_tools()
         names = {t.name for t in tools.tools}
@@ -58,6 +58,9 @@ async def test_lists_all_thirty_three_tools():
             "get_config",
             "resolve_model_table",
             "model_freshness",
+            "list_missing_intervals",
+            "evaluate_model",
+            "lint_models",
             "start_plan",
             "start_run",
             "get_job_status",
@@ -113,6 +116,9 @@ async def test_read_only_tools_are_flagged_read_only():
             "get_config",
             "resolve_model_table",
             "model_freshness",
+            "list_missing_intervals",
+            "evaluate_model",
+            "lint_models",
             "plan",
             "start_plan",
             "get_job_status",
@@ -248,7 +254,7 @@ async def test_session_survives_a_tool_error_and_keeps_working():
 
 
 async def test_new_metadata_tools_return_structured_json_over_the_wire():
-    """Each 0.4 discovery tool must serialize cleanly through MCP. A raw SQLMesh
+    """Each discovery tool must serialize cleanly through MCP. A raw SQLMesh
     object leaking into a result (as once happened with a snapshot method)
     would only surface here, not in direct function-call tests.
     """
@@ -259,6 +265,7 @@ async def test_new_metadata_tools_return_structured_json_over_the_wire():
         "list_audits": {},
         "list_tests": {},
         "get_config": {},
+        "lint_models": {},
         "resolve_model_table": {
             "model_name": "sqlmesh_example.full_model",
             "environment": "never_applied_env",
@@ -274,3 +281,27 @@ async def test_new_metadata_tools_return_structured_json_over_the_wire():
             assert result.is_error is not True, (name, result.content)
             payload = json.loads(result.content[0].text)
             assert "<bound method" not in json.dumps(payload), name
+
+
+async def test_lint_violations_do_not_corrupt_the_stdio_stream(tmp_path):
+    """SQLMesh prints lint violations to its console. Over stdio that console is
+    the protocol stream, so a leak there would break the session.
+    """
+    import json
+    import shutil
+
+    root = tmp_path / "project"
+    shutil.copytree(DEMO_PROJECT, root, ignore=shutil.ignore_patterns(".cache", "logs"))
+    config = (root / "config.yaml").read_text()
+    (root / "config.yaml").write_text(
+        config.replace("database: db.db", f"database: {root / 'db.db'}")
+    )
+    (root / "models" / "star_model.sql").write_text(
+        "MODEL (name sqlmesh_example.star_model, kind VIEW, columns (id INT));\n\n"
+        "SELECT * FROM some_schema.unknown_table;\n"
+    )
+    async with open_session(root) as session:
+        result = await session.call_tool("lint_models", {})
+        assert result.is_error is not True, result.content
+        assert json.loads(result.content[0].text)["passed"] is False
+        assert (await session.call_tool("list_models", {})).is_error is not True

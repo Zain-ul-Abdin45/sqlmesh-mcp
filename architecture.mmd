@@ -11,7 +11,7 @@ flowchart TB
         auth["Identity and scope context<br/>named clients, expiry, read/mutate/approve/write/operate"]
         errors["Error translation<br/>SQLMesh/dataveil errors -> ToolError"]
         ro["Read-only tools<br/>metadata, lineage, diffs, health, impact, previews"]
-        discovery["Discovery tools<br/>render, audits, tests, redacted config,<br/>table resolution, freshness"]
+        discovery["Discovery tools<br/>render, audits, tests, redacted config,<br/>table resolution, freshness,<br/>missing intervals, lint, evaluate"]
         write["Mutation tools<br/>plan/apply, run, format, cleansing"]
         jobs["Async jobs<br/>start_plan / start_run / status / cancel"]
         resources["MCP resources and prompts<br/>models, model SQL, lineage, explain, review"]

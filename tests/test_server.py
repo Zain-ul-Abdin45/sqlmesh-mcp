@@ -82,6 +82,10 @@ def extended_project(tmp_path, monkeypatch):
     root = tmp_path / "project"
     shutil.copytree(DEMO_PROJECT, root, ignore=shutil.ignore_patterns(".cache", "logs"))
     config = (root / "config.yaml").read_text()
+    # SQLMesh reuses DuckDB connections by configured path within a process, so
+    # a relative "db.db" here would be the same database the other tests use.
+    assert "database: db.db" in config
+    config = config.replace("database: db.db", f"database: {root / 'db.db'}")
     config = config.replace(
         "default_gateway: duckdb",
         "  warehouse:\n"
@@ -239,6 +243,171 @@ def test_model_freshness_reports_nothing_processed_before_deployment():
     assert result["time_column"] == "event_date"
     assert result["deployed"] is False
     assert result["latest_processed_date"] is None
+    assert result["has_gaps"] is None
+
+
+def test_model_freshness_reports_gaps_in_processed_history(extended_project):
+    from sqlmesh.utils.date import to_timestamp
+
+    from sqlmesh_mcp.context import get_context
+    from sqlmesh_mcp.server import apply_plan, model_freshness, plan
+
+    name = "sqlmesh_example.incremental_model"
+    apply_plan(plan(environment="prod")["plan_id"], confirm=True)
+    before = model_freshness(name)
+    assert before["has_gaps"] is False
+
+    ctx = get_context()
+    snapshot = ctx.get_snapshot(name, raise_if_missing=True)
+    february = (to_timestamp("2020-02-01"), to_timestamp("2020-03-01"))
+    ctx.state_sync.remove_intervals([(snapshot, february)])
+
+    after = model_freshness(name)
+    assert before["gaps"] == []
+    assert after["has_gaps"] is True
+    assert after["gap_count"] == 1
+    assert after["gaps"] == [
+        {"from": "2020-02-01T00:00:00+00:00", "until": "2020-03-01T00:00:00+00:00"}
+    ]
+    assert after["processed_from"] == before["processed_from"]
+    assert after["latest_processed_date"] == before["latest_processed_date"]
+
+
+def test_list_missing_intervals_reports_unprocessed_ranges(extended_project):
+    from sqlmesh.utils.date import to_timestamp
+
+    from sqlmesh_mcp.context import get_context
+    from sqlmesh_mcp.server import apply_plan, list_missing_intervals, plan
+
+    name = "sqlmesh_example.incremental_model"
+    apply_plan(plan(environment="prod")["plan_id"], confirm=True)
+    assert list_missing_intervals(model_name=name)["up_to_date"] is True
+
+    ctx = get_context()
+    snapshot = ctx.get_snapshot(name, raise_if_missing=True)
+    february = (to_timestamp("2020-02-01"), to_timestamp("2020-03-01"))
+    ctx.state_sync.remove_intervals([(snapshot, february)])
+
+    result = list_missing_intervals()
+    assert result["up_to_date"] is False
+    assert result["models"] == [
+        {
+            "model": name,
+            "interval_count": 29,
+            "range_count": 1,
+            "ranges": [
+                {"from": "2020-02-01T00:00:00+00:00", "until": "2020-03-01T00:00:00+00:00"}
+            ],
+        }
+    ]
+    assert list_missing_intervals(model_name="sqlmesh_example.full_model")["models"] == []
+
+
+def test_list_missing_intervals_rejects_unknown_and_disallowed_environments(monkeypatch):
+    from sqlmesh_mcp.server import list_missing_intervals
+
+    with pytest.raises(ToolError, match="was not found"):
+        list_missing_intervals("never_applied_env")
+    monkeypatch.setenv("SQLMESH_ALLOWED_ENVIRONMENTS", "staging")
+    with pytest.raises(ToolError):
+        list_missing_intervals("prod")
+
+
+def test_evaluate_model_runs_unplanned_changes_with_a_row_cap_and_masking(extended_project):
+    from sqlmesh_mcp.context import get_context
+    from sqlmesh_mcp.server import apply_plan, evaluate_model, plan
+
+    apply_plan(plan(environment="prod")["plan_id"], confirm=True)
+    path = extended_project / "models" / "incremental_model.sql"
+    original = path.read_text()
+    changed = original.replace("'@example.com'", "'@changed.example'").replace(
+        "  item_id,", "  item_id + 1000 AS item_id,"
+    )
+    assert "item_id + 1000" in changed
+    path.write_text(changed)
+    get_context.cache_clear()
+
+    name = "sqlmesh_example.incremental_model"
+    result = evaluate_model(name, start="2020-01-01", end="2020-01-31", limit=2)
+    assert len(result["rows"]) == 2
+    assert all(row["item_id"] > 1000 for row in result["rows"])
+    assert all(row["customer_email"] == "[REDACTED]" for row in result["rows"])
+    # Nothing was saved: the deployed table still has the original values.
+    deployed = get_context().fetchdf(f"SELECT MAX(item_id) AS item_id FROM {name}")
+    assert deployed["item_id"][0] < 1000
+
+
+def test_evaluate_model_enforces_preview_limits(monkeypatch):
+    from sqlmesh_mcp.server import evaluate_model
+
+    monkeypatch.setenv("SQLMESH_MAX_RESULT_ROWS", "5")
+    monkeypatch.delenv("SQLMESH_ALLOW_UNMASKED_PREVIEW", raising=False)
+    with pytest.raises(ToolError, match="between 1 and 5"):
+        evaluate_model("sqlmesh_example.full_model", limit=6)
+    with pytest.raises(ToolError, match="SQLMESH_ALLOW_UNMASKED_PREVIEW"):
+        evaluate_model("sqlmesh_example.full_model", limit=1, mask_sensitive=False)
+
+
+def test_evaluate_model_refuses_models_that_could_have_side_effects(extended_project):
+    from sqlmesh_mcp.server import evaluate_model
+
+    (extended_project / "models" / "side_effect_model.sql").write_text(
+        "MODEL (name sqlmesh_example.side_effect_model, kind FULL);\n\n"
+        "CREATE TABLE should_never_exist (id INT);\n\n"
+        "SELECT 1 AS id;\n"
+    )
+    with pytest.raises(ToolError, match="pre- or post-statements"):
+        evaluate_model("sqlmesh_example.side_effect_model")
+    with pytest.raises(ToolError, match="not a SQL model"):
+        evaluate_model("sqlmesh_example.seed_model")
+
+
+def test_evaluate_model_hides_raw_warehouse_errors(extended_project):
+    from sqlmesh_mcp.server import evaluate_model
+
+    (extended_project / "models" / "broken_model.sql").write_text(
+        "MODEL (name sqlmesh_example.broken_model, kind FULL, columns (id INT));\n\n"
+        f"SELECT CAST('{FAKE_SECRET}' AS INT) AS id;\n"
+    )
+    with pytest.raises(ToolError, match="could not evaluate") as error:
+        evaluate_model("sqlmesh_example.broken_model")
+    assert FAKE_SECRET not in str(error.value)
+
+
+def test_lint_models_passes_on_the_demo_project():
+    from sqlmesh_mcp.server import lint_models
+
+    assert lint_models() == {"linter_enabled": True, "passed": True, "violations": []}
+
+
+def test_lint_models_reports_violations_and_filters_by_model(extended_project):
+    from sqlmesh_mcp.server import lint_models, list_models
+
+    path = extended_project / "models" / "star_model.sql"
+    path.write_text(
+        "MODEL (name sqlmesh_example.star_model, kind VIEW, columns (id INT));\n\n"
+        "SELECT * FROM some_schema.unknown_table;\n"
+    )
+    result = lint_models("sqlmesh_example.star_model")
+    assert result["passed"] is False
+    violation = result["violations"][0]
+    assert violation["model"] == "sqlmesh_example.star_model"
+    assert violation["rule"] == "invalidselectstarexpansion"
+    assert violation["level"] == "error"
+    assert violation["path"] == str(path)
+    assert lint_models("sqlmesh_example.full_model")["passed"] is True
+    # Linting one model must not shrink the shared cached context.
+    assert len(list_models()) == 5
+
+
+def test_lint_models_says_when_the_linter_is_disabled(extended_project):
+    from sqlmesh_mcp.server import lint_models
+
+    config = extended_project / "config.yaml"
+    text = config.read_text()
+    assert "enabled: true" in text
+    config.write_text(text.replace("enabled: true", "enabled: false"))
+    assert lint_models() == {"linter_enabled": False, "passed": None, "violations": []}
 
 
 def test_get_model_dependencies_returns_upstream_and_downstream_models():
@@ -668,6 +837,7 @@ def test_model_freshness_reports_last_processed_date_not_exclusive_end(applied_p
     result = model_freshness("sqlmesh_example.incremental_model", applied_prod_env)
     assert result["deployed"] is True
     assert result["interval_count"] >= 1
+    assert result["has_gaps"] is False
     assert result["processed_from"].startswith("2020-01-01")
     processed_until = datetime.datetime.fromisoformat(result["processed_until"])
     # Daily intervals end at midnight (exclusive), so the last processed date is the day before.

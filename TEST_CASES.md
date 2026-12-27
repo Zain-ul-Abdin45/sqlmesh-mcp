@@ -25,7 +25,17 @@ and proves our own logic is correct in isolation.
 | `test_no_metadata_tool_leaks_connection_secrets` | With a gateway whose database name and connector settings contain a fake secret, none of `get_config`, `server_info`, `list_models`, `get_model`, `render_model`, `list_audits`, or `list_tests` ever returns that secret |
 | `test_resolve_model_table_reports_an_undeployed_environment` | For an environment that was never applied, the resolver says so and returns no table or view names instead of failing |
 | `test_model_freshness_reports_unsupported_for_models_without_time_column` | A FULL model has no time column, so freshness is reported as unsupported rather than guessed |
-| `test_model_freshness_reports_nothing_processed_before_deployment` | Before an environment exists, freshness names the time column but reports no processed dates |
+| `test_model_freshness_reports_nothing_processed_before_deployment` | Before an environment exists, freshness names the time column but reports no processed dates, and `has_gaps` is null |
+| `test_model_freshness_reports_gaps_in_processed_history` | In an isolated project copy, removing February 2020 from the processed state turns `has_gaps` from false to true and lists that month in `gaps`, while the first and latest processed dates stay the same |
+| `test_list_missing_intervals_reports_unprocessed_ranges` | A fully applied project is up to date; after removing February 2020, exactly that month is reported as 29 intervals in one range, and only for the affected model |
+| `test_list_missing_intervals_rejects_unknown_and_disallowed_environments` | An environment that does not exist, or is outside the allowlist, is refused |
+| `test_evaluate_model_runs_unplanned_changes_with_a_row_cap_and_masking` | Evaluating an edited, unplanned model returns the new values, capped and masked, and leaves the deployed table unchanged |
+| `test_evaluate_model_enforces_preview_limits` | Evaluation obeys `SQLMESH_MAX_RESULT_ROWS` and the unmasked-preview opt-in |
+| `test_evaluate_model_refuses_models_that_could_have_side_effects` | Models with pre- or post-statements, and models that are not SQL, are refused |
+| `test_evaluate_model_hides_raw_warehouse_errors` | A failing query returns a clear error without the warehouse's raw message |
+| `test_lint_models_passes_on_the_demo_project` | The demo project has no lint violations |
+| `test_lint_models_reports_violations_and_filters_by_model` | A violation is reported with its model, rule, level, and file; filtering works and does not shrink the cached project |
+| `test_lint_models_says_when_the_linter_is_disabled` | With the linter off, `passed` is null rather than a misleading true |
 | `test_get_model_dependencies_returns_upstream_and_downstream_models` | Direct upstream dependencies of `full_model` include `incremental_model` |
 | `test_model_impact_returns_transitive_dependencies` | `seed_model`'s transitive downstream impact reaches `full_model` |
 | `test_get_job_status_rejects_unknown_job` | Asking for a job ID that was never issued raises `ToolError` |
@@ -90,14 +100,15 @@ found during development.
 
 | Test | What it checks |
 |---|---|
-| `test_lists_all_thirty_three_tools` | The server advertises exactly the thirty-three tools it should, over the real protocol |
+| `test_lists_all_thirty_six_tools` | The server advertises exactly the thirty-six tools it should, over the real protocol |
 | `test_mutating_tools_are_flagged_destructive_and_not_read_only` | `apply_plan`, `run`, and `apply_cleansing_plan` all carry `destructive_hint=True`, `read_only_hint=False` in their MCP tool annotations — the signal a client uses to warn a user before calling them |
 | `test_approve_cleansing_plan_is_neither_read_only_nor_destructive` | A third annotation shape: `approve_cleansing_plan` mutates server-side approval state (`read_only_hint=False`) but never touches real data (`destructive_hint=False`) |
 | `test_async_run_and_cancel_are_flagged_as_mutating` | `start_run` is destructive, and `cancel_job` mutates server state without being destructive |
 | `test_format_is_mutating_but_not_destructive` | `format` can change project files, so it is not read-only, but it never touches warehouse data |
 | `test_read_only_tools_are_flagged_read_only` | Every other tool, including `profile_model`/`propose_cleansing_plan`/`register_cleansing_plan`, is correctly flagged `read_only_hint=True` |
 | `test_list_models_call_round_trips_real_data` | A real tool call over stdio returns real model data, not just a well-formed empty response |
-| `test_new_metadata_tools_return_structured_json_over_the_wire` | Every 0.4 discovery tool returns valid JSON over the real protocol. A raw SQLMesh object in a result would only show up here |
+| `test_new_metadata_tools_return_structured_json_over_the_wire` | Every discovery tool returns valid JSON over the real protocol. A raw SQLMesh object in a result would only show up here |
+| `test_lint_violations_do_not_corrupt_the_stdio_stream` | SQLMesh prints lint violations to its console; the stdio session still returns the result and keeps working |
 | `test_lists_resources_and_prompts` | The `models` resource and the `explain_model` and `review_plan` prompts are advertised |
 | `test_reads_model_resource_over_the_protocol` | Reading a model resource returns its metadata and columns |
 | `test_gets_model_explanation_prompt_over_the_protocol` | The `explain_model` prompt is filled in with the requested model |

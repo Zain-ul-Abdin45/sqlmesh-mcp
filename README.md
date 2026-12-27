@@ -80,9 +80,12 @@ From there, `lineage("sqlmesh_example.full_model", "num_orders")` traces that co
 | `list_tests` | Yes | List unit tests SQLMesh discovers (`.yaml`/`.yml`, nested folders), optionally for one model, without running them |
 | `get_config` | Yes | Allowlisted configuration summary: gateway names and connection types, model defaults, linter rules. Never returns connection settings |
 | `resolve_model_table` | Yes | Deployed physical table and virtual view for a model in an environment (default `prod`), plus whether local files still match |
-| `model_freshness` | Yes | Last processed date for a time-partitioned model, from SQLMesh interval state rather than table data |
+| `model_freshness` | Yes | Last processed date for a time-partitioned model, from SQLMesh interval state rather than table data. `has_gaps` and `gaps` report unprocessed periods within that history |
+| `list_missing_intervals` | Yes | Intervals an environment has not processed yet, per model, without running anything |
+| `lint_models` | Yes | Violations of the project's configured SQLMesh linter rules, for all models or one |
 | `get_model_dependencies` | Yes | Direct upstream and downstream model dependencies |
 | `fetch_model_data` | Yes | Bounded preview of current model data, capped by `SQLMESH_MAX_RESULT_ROWS` |
+| `evaluate_model` | Yes | Run a model's current query, including unplanned changes, and return a bounded, masked sample without saving it |
 | `server_info` | Yes | Project, capability, transport, and safety configuration metadata |
 | `start_plan` | Yes | Start a plan preview in the background and return a job ID |
 | `start_run` | **No** | Start a scheduled model run in the background; requires `confirm=true` |
@@ -133,9 +136,9 @@ One server process is scoped to a single SQLMesh project, set once via `SQLMESH_
 
 ### Safety and transports
 
-Set `SQLMESH_ALLOWED_ENVIRONMENTS=prod,staging` to restrict plan, run, diff, and table-diff calls to an environment allowlist. When set, mutation calls must include an explicit environment. `SQLMESH_MAX_RESULT_ROWS` defaults to `100` and caps both data previews and table-diff samples. `SQLMESH_PLAN_TTL_SECONDS` defaults to `900`, and `SQLMESH_PLAN_CACHE_SIZE` defaults to `100`; cached plans expire and are bound to the configured project path. Set `SQLMESH_READ_ONLY=true` to disable warehouse, file, and approval-state mutations. Mutating tools still require their individual `confirm=true` gates.
+Set `SQLMESH_ALLOWED_ENVIRONMENTS=prod,staging` to restrict plan, run, diff, and table-diff calls to an environment allowlist. When set, mutation calls must include an explicit environment. `SQLMESH_MAX_RESULT_ROWS` defaults to `100` and caps data previews, model evaluations, and table-diff samples. `SQLMESH_PLAN_TTL_SECONDS` defaults to `900`, and `SQLMESH_PLAN_CACHE_SIZE` defaults to `100`; cached plans expire and are bound to the configured project path. Set `SQLMESH_READ_ONLY=true` to disable warehouse, file, and approval-state mutations. Mutating tools still require their individual `confirm=true` gates.
 
-`fetch_model_data` masks columns whose names suggest email, phone, SSN, social-security, or address data. Set `SQLMESH_PREVIEW_COLUMNS` to a comma-separated column allowlist, or pass `columns` per call. Unmasked values require the explicit `SQLMESH_ALLOW_UNMASKED_PREVIEW=true` opt-in and every preview is audit logged.
+`fetch_model_data` and `evaluate_model` mask columns whose names suggest email, phone, SSN, social-security, or address data. Set `SQLMESH_PREVIEW_COLUMNS` to a comma-separated column allowlist, or pass `columns` per call. Unmasked values require the explicit `SQLMESH_ALLOW_UNMASKED_PREVIEW=true` opt-in and every preview is audit logged. `evaluate_model` runs a query on the warehouse: the row cap bounds what is returned, not what is scanned. It refuses models that are not SQL or that have pre- or post-statements.
 
 stdio remains the default transport. For a networked MCP client, run Streamable HTTP with:
 
