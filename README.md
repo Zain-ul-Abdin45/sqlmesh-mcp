@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Zain-ul-Abdin45/sqlmesh-mcp/main/assets/sqlmesh-mcp-header-dark.svg">
+    <img src="https://raw.githubusercontent.com/Zain-ul-Abdin45/sqlmesh-mcp/main/assets/sqlmesh-mcp-header-light.svg" alt="sqlmesh-mcp: column-level lineage for LLM agents" width="560">
+  </picture>
+</p>
+
 # sqlmesh-mcp
 
 [![CI](https://github.com/Zain-ul-Abdin45/sqlmesh-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Zain-ul-Abdin45/sqlmesh-mcp/actions/workflows/ci.yml)
