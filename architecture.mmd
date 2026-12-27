@@ -11,6 +11,7 @@ flowchart TB
         auth["Identity and scope context<br/>named clients, expiry, read/mutate/approve/write/operate"]
         errors["Error translation<br/>SQLMesh/dataveil errors -> ToolError"]
         ro["Read-only tools<br/>metadata, lineage, diffs, health, impact, previews"]
+        discovery["Discovery tools<br/>render, audits, tests, redacted config,<br/>table resolution, freshness"]
         write["Mutation tools<br/>plan/apply, run, format, cleansing"]
         jobs["Async jobs<br/>start_plan / start_run / status / cancel"]
         resources["MCP resources and prompts<br/>models, model SQL, lineage, explain, review"]
@@ -35,8 +36,9 @@ flowchart TB
 
     warehouse[("Warehouse engine")]
     dataveil["dataveil<br/>profile, classify, validate, cleanse"]
-    files[("Project files<br/>approvals.json / audit.jsonl")]
-    ci["GitHub Actions<br/>ruff + pytest"]
+    files[("Server state<br/>approvals.json / audit.jsonl")]
+    docker["Docker image<br/>non-root, read-only /project,<br/>writes to /var/lib/sqlmesh-mcp"]
+    ci["GitHub Actions<br/>ruff + pytest + container smoke test"]
     tests["Direct and MCP protocol tests"]
     pypi[("PyPI package")]
 
@@ -52,6 +54,7 @@ flowchart TB
     server --> write
     server --> jobs
     server --> resources
+    server --> discovery
 
     write --> envs
     write --> readonly
@@ -65,6 +68,8 @@ flowchart TB
     write --> context
     jobs --> context
     resources --> context
+    discovery --> context
+    discovery --> state
     context --> definitions
     context --> state
     context --> virtual
@@ -80,12 +85,14 @@ flowchart TB
     ci --> server
     ci --> tests
     pypi --> server
+    docker --> server
+    ci --> docker
 
     classDef read fill:#eff6ff,stroke:#2563eb
     classDef mutate fill:#fef2f2,stroke:#dc2626
     classDef security fill:#fff7ed,stroke:#ea580c
     classDef state fill:#f0fdf4,stroke:#16a34a
-    class ro,resources read
+    class ro,resources,discovery read
     class write,jobs mutate
     class auth,envs,readonly,cache,preview,audit,approvals security
     class context,definitions,state,virtual,physical,warehouse,files state

@@ -3,6 +3,42 @@
 All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.4.0] - Unreleased
+
+### Added
+
+- Discovery tools that never run anything: `render_model` for a date range
+  or execution time, `list_audits`, `list_tests`, `get_config`,
+  `resolve_model_table`, and `model_freshness`.
+- `list_audits` reports project audit files, audits declared inside model
+  files, SQLMesh built-in audits, and standalone audits, each with the models
+  that use it.
+- `list_tests` uses SQLMesh's own test discovery, so `.yml` files and nested
+  test folders are found, and it can filter by model.
+- Docker image: non-root user, digest-pinned base image, healthcheck, and all
+  runtime writes (SQLMesh cache, relative DuckDB files, audit and approval
+  records) under `/var/lib/sqlmesh-mcp` so the project can be mounted
+  read-only.
+- CI job that builds the image and smoke-tests it over HTTP against the demo
+  project mounted read-only.
+
+### Security
+
+- `get_config` exposes an explicit allowlist (gateway names and connection
+  types, model defaults, linter rules) and never returns connection settings.
+  A regression test confirms a fake secret placed in a gateway's connection
+  settings never appears in any metadata tool's output.
+
+### Fixed
+
+- `resolve_model_table` returned a method object instead of the physical table
+  name. It now reads the deployed snapshot for the requested environment and
+  reports the local table separately, with whether the two match.
+- `model_freshness` reported the exclusive end of the last processed interval
+  as the latest date, one interval too late. It now reports
+  `latest_processed_date` alongside the raw `processed_from` and
+  `processed_until`, read from SQLMesh interval state for an environment.
+
 ## [0.3.0] - 2026-10-19
 
 ### Added

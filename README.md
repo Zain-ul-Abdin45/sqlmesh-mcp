@@ -75,6 +75,12 @@ From there, `lineage("sqlmesh_example.full_model", "num_orders")` traces that co
 |---|---|---|
 | `list_models` | Yes | List all models in the project with kind, columns, description |
 | `get_model` | Yes | Full detail for one model |
+| `render_model` | Yes | Render a model for a date range or execution time |
+| `list_audits` | Yes | List project, inline, built-in, and standalone audits with the models that use them, without running them |
+| `list_tests` | Yes | List unit tests SQLMesh discovers (`.yaml`/`.yml`, nested folders), optionally for one model, without running them |
+| `get_config` | Yes | Allowlisted configuration summary: gateway names and connection types, model defaults, linter rules. Never returns connection settings |
+| `resolve_model_table` | Yes | Deployed physical table and virtual view for a model in an environment (default `prod`), plus whether local files still match |
+| `model_freshness` | Yes | Last processed date for a time-partitioned model, from SQLMesh interval state rather than table data |
 | `get_model_dependencies` | Yes | Direct upstream and downstream model dependencies |
 | `fetch_model_data` | Yes | Bounded preview of current model data, capped by `SQLMESH_MAX_RESULT_ROWS` |
 | `server_info` | Yes | Project, capability, transport, and safety configuration metadata |
@@ -152,6 +158,45 @@ MCP_TRANSPORT=streamable-http sqlmesh-mcp
 Each client may also include an `expires_at` Unix timestamp. `MCP_AUTH_TOKEN` remains supported as a legacy full-scope token. Authenticated client IDs are included in dataveil audit details.
 
 Approval-gated cleansing plans are persisted at `<project>/.dataveil/approvals.json` with restrictive file permissions. Override the location with `DATAVEIL_APPROVALS_PATH` when the project filesystem is not durable.
+
+### Docker
+
+The image runs the Streamable HTTP transport as a non-root user. It expects
+the SQLMesh project at `/project` and never writes there. SQLMesh's cache,
+relative DuckDB files, and the dataveil audit and approval records all go to
+`/var/lib/sqlmesh-mcp` instead.
+
+For a read-only deployment, mount the project read-only and turn on
+read-only mode so mutating tools are refused up front:
+
+```bash
+docker build -t sqlmesh-mcp .
+docker run --rm -p 8000:8000 \
+  -e MCP_AUTH_TOKEN="$MCP_AUTH_TOKEN" \
+  -e SQLMESH_READ_ONLY=true \
+  -v /path/to/sqlmesh-project:/project:ro \
+  -v sqlmesh-mcp-state:/var/lib/sqlmesh-mcp \
+  sqlmesh-mcp
+```
+
+The state volume is optional. Without it, the cache, audit log, and any
+local DuckDB state are lost when the container is removed.
+
+To apply plans or run models, drop `SQLMESH_READ_ONLY` and use scoped
+tokens through `MCP_AUTH_TOKENS`. The project mount can stay read-only for
+plans and runs, because they write to the warehouse, not the project. Only
+`format` with `check=false` needs a writable project mount.
+
+The image has a healthcheck that treats any HTTP response from the MCP
+endpoint as healthy, including the expected 401 without a token. CI builds
+the image and smoke-tests it against the demo project on every push.
+
+OAuth providers and external secret managers are deployment integrations, not
+embedded credentials in this package. Put OAuth/TLS at an authenticated proxy
+or gateway and inject secrets through the runtime environment or a secret
+manager. A governed semantic-metrics layer is not yet implemented; the
+current contract is SQLMesh model metadata, lineage, plans, audits, and
+bounded previews rather than arbitrary natural-language SQL execution.
 
 ## Testing
 

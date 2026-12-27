@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextvars
+import datetime
 import functools
 import hmac
 import json
@@ -388,6 +389,258 @@ def get_model(model_name: str) -> dict:
     summary = _model_summary(model)
     summary["query"] = model.render_query_or_raise().sql(dialect=model.dialect, pretty=True)
     return summary
+
+
+@server.tool(annotations=ToolAnnotations(read_only_hint=True))
+@_translate_errors
+def render_model(
+    model_name: str,
+    start: str | None = None,
+    end: str | None = None,
+    execution_time: str | None = None,
+    expand: bool = False,
+) -> dict:
+    """Render a model query for a date range or execution time."""
+    ctx = get_context()
+    model = ctx.get_model(model_name, raise_if_missing=True)
+    query = ctx.render(
+        model,
+        start=start,
+        end=end,
+        execution_time=execution_time,
+        expand=expand,
+    )
+    return {
+        "model": model.name,
+        "start": start,
+        "end": end,
+        "execution_time": execution_time,
+        "query": query.sql(dialect=model.dialect, pretty=True),
+    }
+
+
+def _node_path(node: Any) -> str | None:
+    """Source file of a SQLMesh model or audit, or None when it has no file of its own.
+
+    SQLMesh keeps the source path in a private attribute, so read it defensively.
+    """
+    path = getattr(node, "_path", None)
+    if not path or str(path) in ("", "."):
+        return None
+    return str(path)
+
+
+@server.tool(annotations=ToolAnnotations(read_only_hint=True))
+@_translate_errors
+def list_audits() -> list[dict]:
+    """List audits attached to models and standalone audits, without running them.
+
+    Covers project audit files, audits defined inline in model files, and
+    SQLMesh built-in audits (such as not_null) referenced by a model.
+    """
+    ctx = get_context()
+    audits: dict[str, dict] = {}
+    for model in ctx.models.values():
+        definitions = model.audit_definitions
+        for audit_name, _args in model.audits:
+            entry = audits.get(audit_name)
+            if entry is None:
+                definition = definitions.get(audit_name)
+                path = _node_path(definition) if definition else None
+                kind = "project" if path else "built_in"
+                if definition and path is None:
+                    # Audits declared inside a model file carry no path of their own.
+                    kind, path = "inline", _node_path(model)
+                entry = {
+                    "name": audit_name,
+                    "kind": kind,
+                    "path": path,
+                    "models": [],
+                }
+                audits[audit_name] = entry
+            entry["models"].append(model.name)
+    for audit in ctx.standalone_audits.values():
+        audits.setdefault(
+            audit.name,
+            {
+                "name": audit.name,
+                "kind": "standalone",
+                "path": _node_path(audit),
+                "models": [],
+            },
+        )
+    for entry in audits.values():
+        entry["models"].sort()
+    return sorted(audits.values(), key=lambda entry: entry["name"])
+
+
+@server.tool(annotations=ToolAnnotations(read_only_hint=True))
+@_translate_errors
+def list_tests(model_name: str | None = None) -> list[dict]:
+    """List unit-test cases SQLMesh discovered in the project, without running them."""
+    ctx = get_context()
+    model_names = None
+    if model_name is not None:
+        model_names = [ctx.get_model(model_name, raise_if_missing=True).name]
+    return [
+        {
+            "name": test.test_name,
+            "path": str(test.path),
+            "model": test.model_name or None,
+        }
+        for test in sorted(
+            ctx.select_tests(model_names=model_names),
+            key=lambda test: (str(test.path), test.test_name),
+        )
+    ]
+
+
+@server.tool(annotations=ToolAnnotations(read_only_hint=True))
+@_translate_errors
+def get_config() -> dict:
+    """Return an allowlisted, redacted SQLMesh configuration summary.
+
+    Connection settings are never echoed: each gateway reports only its
+    connection type, so hosts, databases, users, passwords, and tokens stay
+    on the server.
+    """
+    ctx = get_context()
+    config = ctx.config
+    gateways = {}
+    for name, gateway in config.gateways.items():
+        connection = gateway.connection
+        gateways[name] = {
+            "connection_type": getattr(connection, "type_", None) or type(connection).__name__,
+        }
+    defaults = config.model_defaults
+    return {
+        "default_gateway": config.default_gateway or None,
+        "gateways": gateways,
+        "model_defaults": {
+            "dialect": defaults.dialect,
+            "cron": defaults.cron,
+            "start": str(defaults.start) if defaults.start is not None else None,
+        },
+        "linter": {
+            "enabled": config.linter.enabled,
+            "rules": sorted(config.linter.rules),
+        },
+    }
+
+
+def _deployed_snapshot(ctx: Any, model: Any, environment: str) -> tuple[Any, Any]:
+    """Return (environment, deployed snapshot table info) for a model, or Nones."""
+    env = ctx.state_reader.get_environment(environment)
+    if env is None:
+        return None, None
+    for table_info in env.snapshots:
+        if table_info.name == model.fqn:
+            return env, table_info
+    return env, None
+
+
+@server.tool(annotations=ToolAnnotations(read_only_hint=True))
+@_translate_errors
+def resolve_model_table(model_name: str, environment: str = "prod") -> dict:
+    """Resolve the physical table and virtual view a model uses in an environment.
+
+    `physical_table` and `virtual_view` describe what is deployed in the
+    environment. `local_physical_table` is the table the current project files
+    would use; it is null when local changes have not been planned yet, and
+    `local_matches_deployed` is false when the files have drifted from the
+    deployed version.
+    """
+    _check_environment(environment)
+    ctx = get_context()
+    model = ctx.get_model(model_name, raise_if_missing=True)
+    env, table_info = _deployed_snapshot(ctx, model, environment)
+
+    local_snapshot = ctx.get_snapshot(model)
+    local_table = None
+    if local_snapshot is not None:
+        try:
+            local_table = local_snapshot.table_name()
+        except SQLMeshError:
+            local_table = None
+
+    result = {
+        "model": model.name,
+        "environment": environment,
+        "environment_exists": env is not None,
+        "deployed": table_info is not None,
+        "physical_schema": model.physical_schema,
+        "physical_table": table_info.table_name() if table_info else None,
+        "virtual_view": (
+            table_info.qualified_view_name.for_environment(env.naming_info, model.dialect)
+            if table_info
+            else None
+        ),
+        "local_physical_table": local_table,
+        "local_matches_deployed": bool(
+            table_info and local_snapshot and table_info.snapshot_id == local_snapshot.snapshot_id
+        ),
+    }
+    return result
+
+
+def _iso_from_millis(value: int) -> str:
+    return datetime.datetime.fromtimestamp(value / 1000, tz=datetime.timezone.utc).isoformat()
+
+
+@server.tool(annotations=ToolAnnotations(read_only_hint=True))
+@_translate_errors
+def model_freshness(model_name: str, environment: str = "prod") -> dict:
+    """Report how far SQLMesh has processed a time-partitioned model in an environment.
+
+    This reads SQLMesh's interval state, not the table data.
+    `processed_until` is the exclusive end of the latest processed interval,
+    so `latest_processed_date` (one millisecond earlier) is the last date with
+    processed data.
+    """
+    _check_environment(environment)
+    ctx = get_context()
+    model = ctx.get_model(model_name, raise_if_missing=True)
+    time_column = getattr(model, "time_column", None)
+    if time_column is None:
+        return {
+            "model": model.name,
+            "environment": environment,
+            "supported": False,
+            "reason": "model has no time column",
+        }
+    column = getattr(time_column.column, "name", None) or str(time_column.column)
+    result: dict[str, Any] = {
+        "model": model.name,
+        "environment": environment,
+        "supported": True,
+        "time_column": column,
+        "source": "sqlmesh_interval_state",
+        "deployed": False,
+        "processed_from": None,
+        "processed_until": None,
+        "latest_processed_date": None,
+        "interval_count": 0,
+    }
+    _env, table_info = _deployed_snapshot(ctx, model, environment)
+    if table_info is None:
+        return result
+    snapshot = ctx.state_reader.get_snapshots([table_info.snapshot_id]).get(
+        table_info.snapshot_id
+    )
+    intervals = list(snapshot.intervals) if snapshot else []
+    result["deployed"] = True
+    result["interval_count"] = len(intervals)
+    if intervals:
+        start = min(interval_start for interval_start, _ in intervals)
+        end = max(interval_end for _, interval_end in intervals)
+        result["processed_from"] = _iso_from_millis(start)
+        result["processed_until"] = _iso_from_millis(end)
+        result["latest_processed_date"] = (
+            datetime.datetime.fromtimestamp((end - 1) / 1000, tz=datetime.timezone.utc)
+            .date()
+            .isoformat()
+        )
+    return result
 
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=True))

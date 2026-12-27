@@ -19,3 +19,33 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: ruff check src tests
       - run: pytest
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build image
+        run: docker build -t sqlmesh-mcp:ci .
+      - name: Start container with a read-only project mount
+        run: |
+          docker run -d --name sqlmesh-mcp-ci -p 8000:8000 \
+            -e MCP_AUTH_TOKEN=ci-smoke-token \
+            -e SQLMESH_READ_ONLY=true \
+            -v "$PWD/examples/demo_project:/project:ro" \
+            sqlmesh-mcp:ci
+      - name: Smoke-test the MCP endpoint
+        run: python scripts/docker_smoke.py http://127.0.0.1:8000/mcp ci-smoke-token
+      - name: Wait for the healthcheck
+        run: |
+          for _ in $(seq 1 30); do
+            status="$(docker inspect --format '{{.State.Health.Status}}' sqlmesh-mcp-ci)"
+            [ "$status" = "healthy" ] && exit 0
+            sleep 3
+          done
+          echo "container health: $status"; exit 1
+      - name: Container logs
+        if: always()
+        run: docker logs sqlmesh-mcp-ci || true

@@ -105,9 +105,8 @@ python3 -m venv /tmp/sqlmesh-mcp-release-check
 Do not run `sqlmesh-mcp --help`: the default stdio MCP server waits for an
 MCP client connection and does not implement a command-line help mode.
 
-Do not run this verification step until the matching version has been
-published. For example, the current published versions are `0.1.0` and
-`0.2.0`; `0.3.0` becomes valid only after completing the release workflow.
+Run this verification step only after the matching version has been published.
+The currently published versions are `0.1.0`, `0.2.0`, and `0.3.0`.
 
 Also verify the package page, version, files, and release metadata on PyPI:
 

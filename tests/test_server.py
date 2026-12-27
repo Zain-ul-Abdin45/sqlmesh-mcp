@@ -56,6 +56,191 @@ def test_get_model_includes_rendered_query():
     assert "seed_model" in model["query"]
 
 
+def test_render_model_supports_execution_time():
+    from sqlmesh_mcp.server import render_model
+
+    rendered = render_model("sqlmesh_example.full_model", execution_time="2026-10-19")
+    assert rendered["model"] == "sqlmesh_example.full_model"
+    assert "incremental_model" in rendered["query"]
+
+
+FAKE_SECRET = "sqlmesh-mcp-test-secret"
+
+
+@pytest.fixture
+def extended_project(tmp_path, monkeypatch):
+    """A copy of the demo project with discovery edge cases and a secret-bearing gateway.
+
+    Adds an inline audit plus a built-in audit on a new model, a unit test in
+    a nested folder with a .yml extension, and a second gateway whose
+    connection settings contain a fake secret that must never leave the server.
+    """
+    import shutil
+
+    from sqlmesh_mcp.context import get_context
+
+    root = tmp_path / "project"
+    shutil.copytree(DEMO_PROJECT, root, ignore=shutil.ignore_patterns(".cache", "logs"))
+    config = (root / "config.yaml").read_text()
+    config = config.replace(
+        "default_gateway: duckdb",
+        "  warehouse:\n"
+        "    connection:\n"
+        "      type: duckdb\n"
+        f"      database: {FAKE_SECRET}-warehouse.db\n"
+        "      connector_config:\n"
+        f"        password: {FAKE_SECRET}\n"
+        "\n"
+        "default_gateway: duckdb",
+    )
+    (root / "config.yaml").write_text(config)
+    (root / "models" / "inline_audit_model.sql").write_text(
+        "MODEL (\n"
+        "  name sqlmesh_example.inline_audit_model,\n"
+        "  kind VIEW,\n"
+        "  audits (assert_item_id_present, not_null(columns := (item_id)))\n"
+        ");\n\n"
+        "SELECT item_id FROM sqlmesh_example.full_model;\n\n"
+        "AUDIT (name assert_item_id_present);\n"
+        "SELECT * FROM @this_model WHERE item_id IS NULL;\n"
+    )
+    (root / "tests" / "nested").mkdir()
+    (root / "tests" / "nested" / "test_inline.yml").write_text(
+        "test_inline_audit_model:\n"
+        "  model: sqlmesh_example.inline_audit_model\n"
+        "  inputs:\n"
+        "    sqlmesh_example.full_model:\n"
+        "      rows:\n"
+        "        - item_id: 1\n"
+        "          num_orders: 2\n"
+        "  outputs:\n"
+        "    query:\n"
+        "      rows:\n"
+        "        - item_id: 1\n"
+    )
+    monkeypatch.setenv("SQLMESH_PROJECT_PATH", str(root))
+    get_context.cache_clear()
+    return root
+
+
+def test_list_audits_reports_project_audit_files_and_their_models():
+    from sqlmesh_mcp.server import list_audits
+
+    assert list_audits() == [
+        {
+            "name": "assert_positive_order_ids",
+            "kind": "project",
+            "path": str(DEMO_PROJECT / "audits" / "assert_positive_order_ids.sql"),
+            "models": ["sqlmesh_example.full_model"],
+        }
+    ]
+
+
+def test_list_audits_includes_inline_and_built_in_audits(extended_project):
+    from sqlmesh_mcp.server import list_audits
+
+    audits = {audit["name"]: audit for audit in list_audits()}
+    inline = audits["assert_item_id_present"]
+    assert inline["kind"] == "inline"
+    assert inline["path"] == str(extended_project / "models" / "inline_audit_model.sql")
+    assert inline["models"] == ["sqlmesh_example.inline_audit_model"]
+    assert audits["not_null"]["kind"] == "built_in"
+    assert audits["not_null"]["path"] is None
+    assert audits["assert_positive_order_ids"]["kind"] == "project"
+
+
+def test_list_tests_reports_demo_unit_tests():
+    from sqlmesh_mcp.server import list_tests
+
+    assert list_tests() == [
+        {
+            "name": "test_example_full_model",
+            "path": str(DEMO_PROJECT / "tests" / "test_full_model.yaml"),
+            "model": "sqlmesh_example.full_model",
+        }
+    ]
+
+
+def test_list_tests_finds_nested_yml_files_and_filters_by_model(extended_project):
+    from sqlmesh_mcp.server import list_tests
+
+    names = {test["name"] for test in list_tests()}
+    assert names == {"test_example_full_model", "test_inline_audit_model"}
+    filtered = list_tests("sqlmesh_example.inline_audit_model")
+    assert filtered == [
+        {
+            "name": "test_inline_audit_model",
+            "path": str(extended_project / "tests" / "nested" / "test_inline.yml"),
+            "model": "sqlmesh_example.inline_audit_model",
+        }
+    ]
+
+
+def test_get_config_reports_only_allowlisted_fields(extended_project):
+    from sqlmesh_mcp.server import get_config
+
+    config = get_config()
+    assert config["default_gateway"] == "duckdb"
+    assert config["gateways"] == {
+        "duckdb": {"connection_type": "duckdb"},
+        "warehouse": {"connection_type": "duckdb"},
+    }
+    assert config["model_defaults"]["dialect"] == "duckdb"
+
+
+def test_no_metadata_tool_leaks_connection_secrets(extended_project):
+    from sqlmesh_mcp.server import (
+        get_config,
+        get_model,
+        list_audits,
+        list_models,
+        list_tests,
+        render_model,
+        server_info,
+    )
+
+    outputs = [
+        get_config(),
+        server_info(),
+        list_models(),
+        get_model("sqlmesh_example.full_model"),
+        render_model("sqlmesh_example.full_model"),
+        list_audits(),
+        list_tests(),
+    ]
+    serialized = json.dumps(outputs, default=str)
+    assert FAKE_SECRET not in serialized
+    assert "connector_config" not in serialized
+
+
+def test_resolve_model_table_reports_an_undeployed_environment():
+    from sqlmesh_mcp.server import resolve_model_table
+
+    result = resolve_model_table("sqlmesh_example.full_model", "never_applied_env")
+    assert result["environment_exists"] is False
+    assert result["deployed"] is False
+    assert result["physical_table"] is None
+    assert result["virtual_view"] is None
+    assert result["physical_schema"] == "sqlmesh__sqlmesh_example"
+
+
+def test_model_freshness_reports_unsupported_for_models_without_time_column():
+    from sqlmesh_mcp.server import model_freshness
+
+    result = model_freshness("sqlmesh_example.full_model")
+    assert result["supported"] is False
+
+
+def test_model_freshness_reports_nothing_processed_before_deployment():
+    from sqlmesh_mcp.server import model_freshness
+
+    result = model_freshness("sqlmesh_example.incremental_model", "never_applied_env")
+    assert result["supported"] is True
+    assert result["time_column"] == "event_date"
+    assert result["deployed"] is False
+    assert result["latest_processed_date"] is None
+
+
 def test_get_model_dependencies_returns_upstream_and_downstream_models():
     from sqlmesh_mcp.server import get_model_dependencies
 
@@ -459,6 +644,38 @@ def test_list_environments_shows_the_applied_environment(applied_prod_env):
     assert "prod" in names
 
 
+def test_resolve_model_table_returns_deployed_table_and_view_names(applied_prod_env):
+    from sqlmesh_mcp.server import resolve_model_table
+
+    result = resolve_model_table("sqlmesh_example.full_model", applied_prod_env)
+    assert result["environment_exists"] is True
+    assert result["deployed"] is True
+    assert isinstance(result["physical_table"], str)
+    assert result["physical_table"].startswith(
+        "db.sqlmesh__sqlmesh_example.sqlmesh_example__full_model__"
+    )
+    assert result["virtual_view"] == "db.sqlmesh_example.full_model"
+    assert result["local_physical_table"] == result["physical_table"]
+    assert result["local_matches_deployed"] is True
+    json.dumps(result)
+
+
+def test_model_freshness_reports_last_processed_date_not_exclusive_end(applied_prod_env):
+    import datetime
+
+    from sqlmesh_mcp.server import model_freshness
+
+    result = model_freshness("sqlmesh_example.incremental_model", applied_prod_env)
+    assert result["deployed"] is True
+    assert result["interval_count"] >= 1
+    assert result["processed_from"].startswith("2020-01-01")
+    processed_until = datetime.datetime.fromisoformat(result["processed_until"])
+    # Daily intervals end at midnight (exclusive), so the last processed date is the day before.
+    assert processed_until.time() == datetime.time(0, 0)
+    expected = (processed_until - datetime.timedelta(days=1)).date().isoformat()
+    assert result["latest_processed_date"] == expected
+
+
 def test_run_reports_nothing_to_do_immediately_after_apply(applied_prod_env):
     """apply_plan already backfilled every interval, so a run right after has nothing due."""
     from sqlmesh_mcp.server import run
@@ -710,3 +927,13 @@ def test_register_approve_and_apply_cleansing_plan_end_to_end(applied_prod_env, 
         apply_cleansing_plan(
             "sqlmesh_example.incremental_model", plan_id=pending["plan_id"], confirm=True
         )
+
+
+def test_package_version_matches_pyproject():
+    import re
+
+    import sqlmesh_mcp
+
+    pyproject = (Path(__file__).parent.parent / "pyproject.toml").read_text()
+    declared = re.search(r'^version = "([^"]+)"', pyproject, re.MULTILINE).group(1)
+    assert sqlmesh_mcp.__version__ == declared

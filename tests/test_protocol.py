@@ -42,7 +42,7 @@ async def open_session():
             yield session
 
 
-async def test_lists_all_twenty_seven_tools():
+async def test_lists_all_thirty_three_tools():
     async with open_session() as session:
         tools = await session.list_tools()
         names = {t.name for t in tools.tools}
@@ -52,6 +52,12 @@ async def test_lists_all_twenty_seven_tools():
             "get_model_dependencies",
             "fetch_model_data",
             "server_info",
+            "render_model",
+            "list_audits",
+            "list_tests",
+            "get_config",
+            "resolve_model_table",
+            "model_freshness",
             "start_plan",
             "start_run",
             "get_job_status",
@@ -101,6 +107,12 @@ async def test_read_only_tools_are_flagged_read_only():
         for name in [
             "list_models",
             "get_model",
+            "render_model",
+            "list_audits",
+            "list_tests",
+            "get_config",
+            "resolve_model_table",
+            "model_freshness",
             "plan",
             "start_plan",
             "get_job_status",
@@ -233,3 +245,32 @@ async def test_session_survives_a_tool_error_and_keeps_working():
 
         result = await session.call_tool("list_models", {})
         assert result.is_error is not True
+
+
+async def test_new_metadata_tools_return_structured_json_over_the_wire():
+    """Each 0.4 discovery tool must serialize cleanly through MCP. A raw SQLMesh
+    object leaking into a result (as once happened with a snapshot method)
+    would only surface here, not in direct function-call tests.
+    """
+    import json
+
+    calls = {
+        "render_model": {"model_name": "sqlmesh_example.full_model"},
+        "list_audits": {},
+        "list_tests": {},
+        "get_config": {},
+        "resolve_model_table": {
+            "model_name": "sqlmesh_example.full_model",
+            "environment": "never_applied_env",
+        },
+        "model_freshness": {
+            "model_name": "sqlmesh_example.incremental_model",
+            "environment": "never_applied_env",
+        },
+    }
+    async with open_session() as session:
+        for name, arguments in calls.items():
+            result = await session.call_tool(name, arguments)
+            assert result.is_error is not True, (name, result.content)
+            payload = json.loads(result.content[0].text)
+            assert "<bound method" not in json.dumps(payload), name
