@@ -20,13 +20,12 @@ DEMO_PROJECT = Path(__file__).parent.parent / "examples" / "demo_project"
 @pytest.fixture(autouse=True)
 def project_env(monkeypatch):
     monkeypatch.setenv("SQLMESH_PROJECT_PATH", str(DEMO_PROJECT))
-    # get_context() is lru_cache'd; make sure each test gets a fresh Context
-    # bound to the env var set above rather than a stale cached one.
-    from sqlmesh_mcp.context import get_context
+    # The Context is cached; make sure each test starts with a fresh one.
+    from sqlmesh_mcp.context import clear_context
 
-    get_context.cache_clear()
+    clear_context()
     yield
-    get_context.cache_clear()
+    clear_context()
 
 
 # ---------------------------------------------------------------------------
@@ -77,7 +76,7 @@ def extended_project(tmp_path, monkeypatch):
     """
     import shutil
 
-    from sqlmesh_mcp.context import get_context
+    from sqlmesh_mcp.context import clear_context
 
     root = tmp_path / "project"
     shutil.copytree(DEMO_PROJECT, root, ignore=shutil.ignore_patterns(".cache", "logs"))
@@ -123,7 +122,7 @@ def extended_project(tmp_path, monkeypatch):
         "        - item_id: 1\n"
     )
     monkeypatch.setenv("SQLMESH_PROJECT_PATH", str(root))
-    get_context.cache_clear()
+    clear_context()
     return root
 
 
@@ -295,9 +294,7 @@ def test_list_missing_intervals_reports_unprocessed_ranges(extended_project):
             "model": name,
             "interval_count": 29,
             "range_count": 1,
-            "ranges": [
-                {"from": "2020-02-01T00:00:00+00:00", "until": "2020-03-01T00:00:00+00:00"}
-            ],
+            "ranges": [{"from": "2020-02-01T00:00:00+00:00", "until": "2020-03-01T00:00:00+00:00"}],
         }
     ]
     assert list_missing_intervals(model_name="sqlmesh_example.full_model")["models"] == []
@@ -325,7 +322,6 @@ def test_evaluate_model_runs_unplanned_changes_with_a_row_cap_and_masking(extend
     )
     assert "item_id + 1000" in changed
     path.write_text(changed)
-    get_context.cache_clear()
 
     name = "sqlmesh_example.incremental_model"
     result = evaluate_model(name, start="2020-01-01", end="2020-01-31", limit=2)
@@ -377,7 +373,12 @@ def test_evaluate_model_hides_raw_warehouse_errors(extended_project):
 def test_lint_models_passes_on_the_demo_project():
     from sqlmesh_mcp.server import lint_models
 
-    assert lint_models() == {"linter_enabled": True, "passed": True, "violations": []}
+    assert lint_models() == {
+        "linter_enabled": True,
+        "passed": True,
+        "violation_count": 0,
+        "violations": [],
+    }
 
 
 def test_lint_models_reports_violations_and_filters_by_model(extended_project):
@@ -407,7 +408,12 @@ def test_lint_models_says_when_the_linter_is_disabled(extended_project):
     text = config.read_text()
     assert "enabled: true" in text
     config.write_text(text.replace("enabled: true", "enabled: false"))
-    assert lint_models() == {"linter_enabled": False, "passed": None, "violations": []}
+    assert lint_models() == {
+        "linter_enabled": False,
+        "passed": None,
+        "violation_count": 0,
+        "violations": [],
+    }
 
 
 def test_get_model_dependencies_returns_upstream_and_downstream_models():
@@ -1062,9 +1068,7 @@ def test_apply_cleansing_plan_rejects_a_plan_id_registered_for_a_different_model
     approve_cleansing_plan(pending["plan_id"], approved_by="alice@example.com")
     monkeypatch.setenv("DATAVEIL_REQUIRE_PLAN_APPROVAL", "true")
     with pytest.raises(ToolError, match="was registered for"):
-        apply_cleansing_plan(
-            "sqlmesh_example.full_model", plan_id=pending["plan_id"], confirm=True
-        )
+        apply_cleansing_plan("sqlmesh_example.full_model", plan_id=pending["plan_id"], confirm=True)
 
 
 def test_register_approve_and_apply_cleansing_plan_end_to_end(applied_prod_env, monkeypatch):
@@ -1107,3 +1111,395 @@ def test_package_version_matches_pyproject():
     pyproject = (Path(__file__).parent.parent / "pyproject.toml").read_text()
     declared = re.search(r'^version = "([^"]+)"', pyproject, re.MULTILINE).group(1)
     assert sqlmesh_mcp.__version__ == declared
+
+
+# ---------------------------------------------------------------------------
+# Large projects, edited files, and concurrent changes
+# ---------------------------------------------------------------------------
+
+
+def _names(models):
+    return [m["name"] for m in models]
+
+
+def test_list_models_filters_and_pages():
+    from sqlmesh_mcp.server import list_models
+
+    everything = sorted(_names(list_models()))
+    assert _names(list_models(search="FULL_mod")) == ["sqlmesh_example.full_model"]
+    assert _names(list_models(kind="seed")) == ["sqlmesh_example.seed_model"]
+    assert list_models(tag="no-such-tag") == []
+    assert list_models(owner="nobody") == []
+
+    first = _names(list_models(limit=2))
+    second = _names(list_models(limit=2, offset=2))
+    assert first + second == everything
+    assert "columns" not in list_models(limit=1, include_columns=False)[0]
+    assert "columns" in list_models(limit=1)[0]
+
+    with pytest.raises(ToolError, match="limit"):
+        list_models(limit=0)
+    with pytest.raises(ToolError, match="offset"):
+        list_models(offset=-1)
+
+
+def test_list_models_filters_by_tag_and_owner(extended_project):
+    from sqlmesh_mcp.server import list_models
+
+    (extended_project / "models" / "owned.sql").write_text(
+        "MODEL (name sqlmesh_example.owned, kind VIEW, owner ana, tags (finance));\n"
+        "SELECT 1 AS id\n"
+    )
+    assert _names(list_models(owner="ana")) == ["sqlmesh_example.owned"]
+    assert _names(list_models(tag="finance")) == ["sqlmesh_example.owned"]
+
+
+def test_project_edits_are_visible_without_a_restart(extended_project):
+    from sqlmesh_mcp.context import get_context
+    from sqlmesh_mcp.server import apply_plan, get_model, list_models, plan
+
+    apply_plan(plan(environment="prod")["plan_id"], confirm=True)
+    before = get_context()
+    assert get_context() is before  # Unchanged files must not trigger a reload.
+
+    path = extended_project / "models" / "full_model.sql"
+    original = path.read_text()
+    changed = original.replace("COUNT(DISTINCT id)", "COUNT(DISTINCT id) * 1")
+    assert changed != original
+    path.write_text(changed)
+    assert any("full_model" in name for name in plan(environment="prod")["modified_models"])
+
+    added = extended_project / "models" / "added.sql"
+    added.write_text("MODEL (name sqlmesh_example.added, kind VIEW);\nSELECT 1 AS id\n")
+    assert get_model("sqlmesh_example.added")["kind"] == "VIEW"
+    added.unlink()
+    assert "sqlmesh_example.added" not in _names(list_models())
+
+
+def test_macro_edits_are_visible_without_a_restart(extended_project):
+    from sqlmesh_mcp.server import get_model
+
+    macro = extended_project / "macros" / "answer.py"
+    source = "from sqlmesh import macro\n\n\n@macro()\ndef answer(evaluator):\n    return {}\n"
+    macro.write_text(source.format(41))
+    (extended_project / "models" / "uses_macro.sql").write_text(
+        "MODEL (name sqlmesh_example.uses_macro, kind VIEW);\nSELECT @answer() AS id\n"
+    )
+    assert "41" in get_model("sqlmesh_example.uses_macro")["query"]
+    macro.write_text(source.format(1042))
+    assert "1042" in get_model("sqlmesh_example.uses_macro")["query"]
+
+
+def test_a_broken_edit_is_reported_and_recovers(extended_project):
+    from sqlmesh_mcp.server import list_models
+
+    count = len(list_models())
+    broken = extended_project / "models" / "broken.sql"
+    broken.write_text("MODEL (name sqlmesh_example.broken, kind VIEW);\nSELECT FROM WHERE (\n")
+    for _ in range(2):
+        with pytest.raises(ToolError, match="broken.sql"):
+            list_models()
+    broken.unlink()
+    assert len(list_models()) == count
+
+
+def test_apply_plan_refuses_when_files_changed_after_the_preview(extended_project):
+    from sqlmesh_mcp.server import apply_plan, list_environments, plan
+
+    preview = plan(environment="prod")
+    (extended_project / "models" / "late.sql").write_text(
+        "MODEL (name sqlmesh_example.late, kind VIEW);\nSELECT 1 AS id\n"
+    )
+    with pytest.raises(ToolError, match="changed after plan"):
+        apply_plan(preview["plan_id"], confirm=True)
+    assert list_environments() == []
+    assert apply_plan(plan(environment="prod")["plan_id"], confirm=True)["applied"]
+
+
+def _wait_for(job_id, *statuses):
+    import time
+
+    from sqlmesh_mcp.server import get_job_status
+
+    deadline = time.monotonic() + 10
+    while (job := get_job_status(job_id))["status"] not in statuses:
+        assert time.monotonic() < deadline, job
+        time.sleep(0.01)
+    return job
+
+
+def test_only_one_change_runs_at_a_time(monkeypatch):
+    import threading
+
+    from sqlmesh.utils import CompletionStatus
+
+    from sqlmesh_mcp.context import get_context
+    from sqlmesh_mcp.server import cancel_job, list_models, run, start_run
+
+    started, release, calls = threading.Event(), threading.Event(), []
+
+    def slow_run(**kwargs):
+        calls.append(kwargs["environment"])
+        started.set()
+        assert release.wait(10)
+        return CompletionStatus.SUCCESS
+
+    monkeypatch.setattr(get_context(), "run", slow_run)
+    try:
+        first = start_run(environment="one", confirm=True)["job_id"]
+        assert started.wait(10)
+        second = start_run(environment="two", confirm=True)["job_id"]
+        third = start_run(environment="three", confirm=True)["job_id"]
+
+        with pytest.raises(ToolError, match="Another change is already running"):
+            run(environment="direct", confirm=True)
+        assert list_models()  # Reads carry on during a change.
+        assert cancel_job(third)["status"] == "cancelled"
+        assert _wait_for(second, "queued")
+        assert calls == ["one"]
+    finally:
+        release.set()
+    assert _wait_for(first, "completed", "failed")["status"] == "completed"
+    assert _wait_for(second, "completed", "failed")["status"] == "completed"
+    assert calls == ["one", "two"]
+    assert run(environment="direct", confirm=True)["status"] == "SUCCESS"
+
+
+def test_cancel_job_returns_for_a_finished_job():
+    import threading
+
+    from sqlmesh_mcp.server import _submit_job, cancel_job
+
+    job_id = _submit_job("test", lambda: "done")
+    _wait_for(job_id, "completed")
+    result = {}
+    # In a thread, so a deadlock fails this test instead of hanging the suite.
+    thread = threading.Thread(target=lambda: result.update(cancel_job(job_id)), daemon=True)
+    thread.start()
+    thread.join(5)
+    assert not thread.is_alive()
+    assert result["status"] == "completed"
+
+
+def test_model_impact_handles_branches_and_ignores_siblings(extended_project):
+    from sqlmesh_mcp.server import model_impact
+
+    impact = model_impact("sqlmesh_example.full_model")
+    assert impact["upstream"] == ["sqlmesh_example.incremental_model", "sqlmesh_example.seed_model"]
+    assert "sqlmesh_example.inline_audit_model" in impact["downstream"]
+    assert "sqlmesh_example.full_model" not in impact["downstream"]
+
+
+@pytest.fixture
+def two_catalog_project(tmp_path, monkeypatch):
+    """A chain of models that starts in a different catalog from the default one."""
+    (tmp_path / "models").mkdir()
+    (tmp_path / "config.yaml").write_text(
+        "gateways:\n  duckdb:\n    connection:\n      type: duckdb\n"
+        "      catalogs: {one: ':memory:', two: ':memory:'}\n"
+        "default_gateway: duckdb\n"
+        "model_defaults: {dialect: duckdb, start: '2026-12-25'}\n"
+    )
+    for name, kind, query in [
+        ("two.s.a", "VIEW", "SELECT 1 AS id, 2 AS other"),
+        ("s.b", "VIEW", "SELECT id, other, raw.x AS x FROM two.s.a CROSS JOIN ext.raw AS raw"),
+        ("s.c", "VIEW", "SELECT id + other AS total, x FROM s.b"),
+    ]:
+        (tmp_path / "models" / f"{name}.sql").write_text(
+            f"MODEL (name {name}, kind {kind});\n{query}\n"
+        )
+    monkeypatch.setenv("SQLMESH_PROJECT_PATH", str(tmp_path))
+    return tmp_path
+
+
+def test_dependencies_are_found_across_catalogs(two_catalog_project):
+    from sqlmesh_mcp.server import get_model_dependencies, model_impact
+
+    assert get_model_dependencies("two.s.a")["downstream"] == ["s.b"]
+    assert model_impact("two.s.a")["downstream"] == ["s.b", "s.c"]
+    assert model_impact("s.c")["upstream"] == ["s.b", "two.s.a"]
+
+
+def test_get_model_dependencies_lists_downstream_models():
+    from sqlmesh_mcp.server import get_model_dependencies
+
+    dependencies = get_model_dependencies("sqlmesh_example.incremental_model")
+    assert dependencies["downstream"] == ["sqlmesh_example.full_model"]
+
+
+def test_lineage_depth_follows_a_column_to_its_sources(two_catalog_project):
+    from sqlmesh_mcp.server import lineage
+
+    result = lineage("s.c", "total", depth=10)
+    reached = {(c["model"], c["column"]): c for c in result["columns"]}
+    assert set(reached) == {
+        ("s.c", "total"),
+        ("s.b", "id"),
+        ("s.b", "other"),
+        ("two.s.a", "id"),
+        ("two.s.a", "other"),
+    }
+    assert reached["s.c", "total"]["depends_on"] == [
+        {"model": "s.b", "column": "id"},
+        {"model": "s.b", "column": "other"},
+    ]
+    assert reached["two.s.a", "id"]["level"] == 2
+    assert reached["two.s.a", "id"]["stopped_because"] == "source"
+    assert result["truncated"] is False
+
+    external = lineage("s.c", "x", depth=10)["columns"][-1]
+    assert external["model"].endswith("ext.raw")
+    assert external["stopped_because"] == "not_in_project"
+
+
+def test_lineage_depth_reports_where_it_stopped(monkeypatch):
+    from sqlmesh_mcp import server
+
+    shallow = server.lineage("sqlmesh_example.full_model", "num_orders", depth=1)["columns"]
+    assert [c["stopped_because"] for c in shallow] == [None, "depth_limit"]
+    full = server.lineage("sqlmesh_example.full_model", "num_orders", depth=5)["columns"]
+    assert full[-1]["model"] == "sqlmesh_example.seed_model"
+    assert full[-1]["stopped_because"] == "not_sql"
+
+    monkeypatch.setattr(server, "MAX_LINEAGE_COLUMNS", 1)
+    assert server.lineage("sqlmesh_example.full_model", "num_orders", depth=5)["truncated"]
+    with pytest.raises(ToolError, match="depth"):
+        server.lineage("sqlmesh_example.full_model", "num_orders", depth=0)
+    for depth in (None, 3):
+        with pytest.raises(ToolError, match="nope"):
+            server.lineage("sqlmesh_example.full_model", "nope", depth=depth)
+
+
+def test_project_overview_counts_models_and_ranks_by_use(extended_project):
+    from sqlmesh_mcp.server import project_overview
+
+    (extended_project / "models" / "owned.sql").write_text(
+        "MODEL (name other.owned, kind VIEW, owner ana, tags (finance, daily));\nSELECT 1 AS id\n"
+    )
+    overview = project_overview(top=1)
+    assert overview["model_count"] == 5
+    assert overview["by_kind"]["counts"]["VIEW"] == 2
+    assert overview["by_schema"] == {"distinct": 2, "counts": {"sqlmesh_example": 4, "other": 1}}
+    assert overview["by_owner"]["counts"] == {"ana": 1}
+    assert overview["without_owner"] == 4
+    assert overview["by_tag"]["counts"] == {"daily": 1, "finance": 1}
+    assert overview["without_upstream_models"] == 2
+    assert overview["without_downstream_models"] == 2
+    assert overview["most_depended_on"] == [
+        {"model": "sqlmesh_example.seed_model", "direct_downstream": 1, "total_downstream": 3}
+    ]
+    with pytest.raises(ToolError, match="top"):
+        project_overview(top=0)
+
+
+def test_project_overview_caps_the_number_of_groups(monkeypatch):
+    from sqlmesh_mcp import server
+
+    monkeypatch.setattr(server, "MAX_OVERVIEW_GROUPS", 1)
+    by_kind = server.project_overview()["by_kind"]
+    assert by_kind["distinct"] == 3
+    assert len(by_kind["counts"]) == 1
+
+
+def test_missing_intervals_and_lint_results_can_be_paged(extended_project):
+    from sqlmesh_mcp.server import apply_plan, lint_models, list_missing_intervals, plan
+
+    apply_plan(plan(environment="prod")["plan_id"], confirm=True)
+    everything = list_missing_intervals("prod", end="2035-01-01")
+    assert everything["model_count"] == len(everything["models"]) > 1
+    page = list_missing_intervals("prod", end="2035-01-01", limit=1, offset=1)
+    assert page["models"] == everything["models"][1:2]
+    assert page["model_count"] == everything["model_count"]
+    assert page["up_to_date"] is False
+
+    for name in ("bad_one", "bad_two"):
+        (extended_project / "models" / f"{name}.sql").write_text(
+            f"MODEL (name sqlmesh_example.{name}, kind VIEW);\n"
+            "SELECT * FROM somewhere.unknown_table\n"
+        )
+    violations = lint_models()
+    assert violations["violation_count"] == len(violations["violations"]) > 1
+    page = lint_models(limit=1)
+    assert page["violations"] == violations["violations"][:1]
+    assert page["violation_count"] == violations["violation_count"]
+    assert page["passed"] == violations["passed"]
+
+
+def test_list_jobs_hides_results_and_other_clients_jobs(monkeypatch):
+    from sqlmesh_mcp import server
+
+    monkeypatch.setattr(server, "_JOBS", {})
+    ids = {}
+    for client in ("ana", "ben"):
+        token = server._AUTH_CONTEXT.set({"client_id": client, "scopes": {"read"}})
+        try:
+            ids[client] = server._submit_job("plan", lambda: {"secret": "result"})
+            _wait_for(ids[client], "completed")
+            listed = server.list_jobs()
+            assert [job["job_id"] for job in listed["jobs"]] == [ids[client]]
+        finally:
+            server._AUTH_CONTEXT.reset(token)
+
+    token = server._AUTH_CONTEXT.set({"client_id": "ops", "scopes": {"read", "operate"}})
+    try:
+        everyone = server.list_jobs(limit=1)
+    finally:
+        server._AUTH_CONTEXT.reset(token)
+    assert everyone["job_count"] == 2
+    assert [job["job_id"] for job in everyone["jobs"]] == [ids["ben"]]
+    assert "result" not in everyone["jobs"][0]
+    assert server.list_jobs(status="failed") == {"job_count": 0, "jobs": []}
+    with pytest.raises(ToolError, match="status"):
+        server.list_jobs(status="lost")
+
+
+def test_old_finished_jobs_are_forgotten_but_active_ones_are_kept(monkeypatch):
+    import threading
+
+    from sqlmesh_mcp import server
+
+    monkeypatch.setattr(server, "_JOBS", {})
+    monkeypatch.setattr(server, "MAX_FINISHED_JOBS", 2)
+    release = threading.Event()
+    try:
+        active = server._submit_job("test", lambda: release.wait(10))
+        finished = []
+        for _ in range(5):
+            finished.append(server._submit_job("test", lambda: "done"))
+            _wait_for(finished[-1], "completed")
+        # Cleanup happens on submit, so the newest job joins the two that were kept.
+        assert set(server._JOBS) == {active, *finished[-3:]}
+    finally:
+        release.set()
+
+
+def test_plan_reports_how_risky_each_change_is(extended_project):
+    from sqlmesh_mcp.server import apply_plan, plan
+
+    first = plan(environment="prod")
+    assert first["change_count"] == 0  # New models can't break anything downstream.
+    apply_plan(first["plan_id"], confirm=True)
+
+    incremental = extended_project / "models" / "incremental_model.sql"
+    original = incremental.read_text()
+    assert "  item_id," in original
+    incremental.write_text(original.replace("  item_id,", "  item_id * 1 AS item_id,"))
+    audited = extended_project / "models" / "inline_audit_model.sql"
+    audited.write_text(audited.read_text().replace("kind VIEW,", "kind VIEW, owner ana,"))
+
+    risk = plan(environment="prod")
+    assert risk["has_breaking_changes"] is True
+    assert risk["change_count"] == 2
+    assert risk["changes"] == [
+        {
+            "model": "sqlmesh_example.incremental_model",
+            "category": "breaking",
+            "downstream_models": 2,
+        },
+        {
+            "model": "sqlmesh_example.inline_audit_model",
+            "category": "indirect_breaking",
+            "downstream_models": 0,
+        },
+    ]
+    assert risk["indirectly_modified_count"] == 1

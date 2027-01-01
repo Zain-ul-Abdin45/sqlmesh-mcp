@@ -100,7 +100,7 @@ found during development.
 
 | Test | What it checks |
 |---|---|
-| `test_lists_all_thirty_six_tools` | The server advertises exactly the thirty-six tools it should, over the real protocol |
+| `test_lists_all_thirty_eight_tools` | The server advertises exactly the thirty-eight tools it should, over the real protocol |
 | `test_mutating_tools_are_flagged_destructive_and_not_read_only` | `apply_plan`, `run`, and `apply_cleansing_plan` all carry `destructive_hint=True`, `read_only_hint=False` in their MCP tool annotations — the signal a client uses to warn a user before calling them |
 | `test_approve_cleansing_plan_is_neither_read_only_nor_destructive` | A third annotation shape: `approve_cleansing_plan` mutates server-side approval state (`read_only_hint=False`) but never touches real data (`destructive_hint=False`) |
 | `test_async_run_and_cancel_are_flagged_as_mutating` | `start_run` is destructive, and `cancel_job` mutates server state without being destructive |
@@ -120,6 +120,30 @@ found during development.
 | `test_session_survives_a_tool_error_and_keeps_working` | A tool error doesn't crash the server process or corrupt the session — proven by making a real, successful call immediately after two failures |
 
 Note: `test_protocol.py` deliberately never calls `apply_plan`/`apply_cleansing_plan` with `confirm=true` against `prod` — unlike `test_server.py`'s direct-call tests (each call clears `get_context`'s cache per test but still shares one real `db.db`), subprocess-spawned sessions here share that same file across the whole file, and an early protocol test actually applying a plan broke `test_server.py`'s later ordering-sensitive "nothing applied yet" assumptions when both files ran in one `pytest` session. Keep it that way, or give any such test its own isolated project directory.
+
+## `tests/test_server.py` — large projects, edited files, and concurrent changes
+
+| Test | What it proves |
+|---|---|
+| `test_list_models_filters_and_pages` | Search, kind, paging, and `include_columns` work, pages add up to the full list, and bad limits are refused |
+| `test_list_models_filters_by_tag_and_owner` | Only models with the given tag or owner are returned |
+| `test_project_edits_are_visible_without_a_restart` | Edited, added, and deleted models are seen by the next call, and unchanged files do not trigger a reload |
+| `test_macro_edits_are_visible_without_a_restart` | Editing a Python macro changes the rendered query of a model that uses it |
+| `test_a_broken_edit_is_reported_and_recovers` | A syntax error names the broken file on every call, and fixing it restores the server |
+| `test_apply_plan_refuses_when_files_changed_after_the_preview` | An outdated preview is refused and applies nothing; a new preview works |
+| `test_only_one_change_runs_at_a_time` | During a run, direct changes are refused, reads work, queued runs wait, and a queued run can be cancelled |
+| `test_cancel_job_returns_for_a_finished_job` | Cancelling a finished job returns its status instead of deadlocking |
+| `test_model_impact_handles_branches_and_ignores_siblings` | Upstream and downstream sets are exact for a model in the middle of the graph |
+| `test_dependencies_are_found_across_catalogs` | Direct and transitive dependencies are found when models live in different catalogs |
+| `test_get_model_dependencies_lists_downstream_models` | The downstream list is no longer always empty |
+| `test_lineage_depth_follows_a_column_to_its_sources` | `depth` reaches every source column, with levels and parents, including a table outside the project |
+| `test_lineage_depth_reports_where_it_stopped` | Depth limits, seed models, truncation, bad depths, and unknown columns are all reported |
+| `test_project_overview_counts_models_and_ranks_by_use` | Counts and the most depended-on model are exact |
+| `test_project_overview_caps_the_number_of_groups` | Many distinct groups cannot make the overview large |
+| `test_missing_intervals_and_lint_results_can_be_paged` | Pages match the full result, and totals and pass/fail do not depend on the page |
+| `test_list_jobs_hides_results_and_other_clients_jobs` | A client sees only its own jobs without `operate`, and results are never listed |
+| `test_old_finished_jobs_are_forgotten_but_active_ones_are_kept` | Cleanup removes only old finished jobs |
+| `test_plan_reports_how_risky_each_change_is` | Edited models are listed riskiest first with category and downstream count, and indirect changes are counted |
 
 ## `scripts/docker_smoke.py` — the container image in CI
 

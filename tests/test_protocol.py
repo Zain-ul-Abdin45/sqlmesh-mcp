@@ -42,7 +42,7 @@ async def open_session(project: Path = DEMO_PROJECT):
             yield session
 
 
-async def test_lists_all_thirty_six_tools():
+async def test_lists_all_thirty_eight_tools():
     async with open_session() as session:
         tools = await session.list_tools()
         names = {t.name for t in tools.tools}
@@ -64,6 +64,8 @@ async def test_lists_all_thirty_six_tools():
             "start_plan",
             "start_run",
             "get_job_status",
+            "list_jobs",
+            "project_overview",
             "cancel_job",
             "model_impact",
             "environment_health",
@@ -122,6 +124,8 @@ async def test_read_only_tools_are_flagged_read_only():
             "plan",
             "start_plan",
             "get_job_status",
+            "list_jobs",
+            "project_overview",
             "lineage",
             "run_audit",
             "run_test",

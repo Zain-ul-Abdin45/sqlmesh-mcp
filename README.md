@@ -80,7 +80,7 @@ From there, `lineage("sqlmesh_example.full_model", "num_orders")` traces that co
 
 | Tool | Read-only? | Description |
 |---|---|---|
-| `list_models` | Yes | List all models in the project with kind, columns, description |
+| `list_models` | Yes | List models with kind, columns, description; filter by name, kind, tag, or owner, and page through large projects |
 | `get_model` | Yes | Full detail for one model |
 | `render_model` | Yes | Render a model for a date range or execution time |
 | `list_audits` | Yes | List project, inline, built-in, and standalone audits with the models that use them, without running them |
@@ -94,16 +94,18 @@ From there, `lineage("sqlmesh_example.full_model", "num_orders")` traces that co
 | `fetch_model_data` | Yes | Bounded preview of current model data, capped by `SQLMESH_MAX_RESULT_ROWS` |
 | `evaluate_model` | Yes | Run a model's current query, including unplanned changes, and return a bounded, masked sample without saving it |
 | `server_info` | Yes | Project, capability, transport, and safety configuration metadata |
+| `project_overview` | Yes | Model counts by kind, schema, owner, and tag, plus the most depended-on models; the best first call on a large project |
 | `start_plan` | Yes | Start a plan preview in the background and return a job ID |
 | `start_run` | **No** | Start a scheduled model run in the background; requires `confirm=true` |
 | `get_job_status` | Yes | Inspect a background plan or run job |
+| `list_jobs` | Yes | List background jobs without their results; the last 100 finished jobs are kept |
 | `cancel_job` | No | Cancel a queued background job |
 | `model_impact` | Yes | Return transitive upstream and downstream model impact |
 | `environment_health` | Yes | Summarize environment existence, snapshots, and project drift |
 | `audit_history` | Yes | Read recent dataveil audit events without cell values |
 | `plan` | Yes | Preview what a plan against an environment would change |
 | `apply_plan` | **No** | Apply a previously-previewed plan. Requires `confirm=true`. |
-| `lineage` | Yes | Column-level lineage for a model's column |
+| `lineage` | Yes | Column-level lineage for a model's column: direct parents, or every step back to its sources with `depth` |
 | `run_audit` | Yes | Run a model's audits |
 | `run_test` | Yes | Run a model's unit tests |
 | `diff_environment` | Yes | Diff two environments |
@@ -139,11 +141,11 @@ By default, `apply_cleansing_plan` accepts a plan directly (plus `confirm=true`)
 
 Every call to these three tools is appended to a local JSON-lines audit log (`<project>/.dataveil/audit.jsonl` by default; override with `DATAVEIL_AUDIT_LOG_PATH`) — who/what/when, enough to reconstruct what happened without re-running anything, never a literal cell value.
 
-One server process is scoped to a single SQLMesh project, set once via `SQLMESH_PROJECT_PATH` (the context is cached for the life of the process). Point a client at multiple projects by running multiple server instances, one per `SQLMESH_PROJECT_PATH`.
+One server process is scoped to a single SQLMesh project, set once via `SQLMESH_PROJECT_PATH` (the project is reloaded when its files change, so edits are visible to the next call). Point a client at multiple projects by running multiple server instances, one per `SQLMESH_PROJECT_PATH`.
 
 ### Safety and transports
 
-Set `SQLMESH_ALLOWED_ENVIRONMENTS=prod,staging` to restrict plan, run, diff, and table-diff calls to an environment allowlist. When set, mutation calls must include an explicit environment. `SQLMESH_MAX_RESULT_ROWS` defaults to `100` and caps data previews, model evaluations, and table-diff samples. `SQLMESH_PLAN_TTL_SECONDS` defaults to `900`, and `SQLMESH_PLAN_CACHE_SIZE` defaults to `100`; cached plans expire and are bound to the configured project path. Set `SQLMESH_READ_ONLY=true` to disable warehouse, file, and approval-state mutations. Mutating tools still require their individual `confirm=true` gates.
+Set `SQLMESH_ALLOWED_ENVIRONMENTS=prod,staging` to restrict plan, run, diff, and table-diff calls to an environment allowlist. When set, mutation calls must include an explicit environment. `SQLMESH_MAX_RESULT_ROWS` defaults to `100` and caps data previews, model evaluations, and table-diff samples. `SQLMESH_PLAN_TTL_SECONDS` defaults to `900`, and `SQLMESH_PLAN_CACHE_SIZE` defaults to `100`; cached plans expire, are bound to the configured project path, and are refused if project files change after the preview. One server process makes one change at a time: a direct call is refused while another change is running, and `start_run` jobs queue. This does not coordinate with other servers or a SQLMesh CLI using the same project. Set `SQLMESH_READ_ONLY=true` to disable warehouse, file, and approval-state mutations. Mutating tools still require their individual `confirm=true` gates.
 
 `fetch_model_data` and `evaluate_model` mask columns whose names suggest email, phone, SSN, social-security, or address data. Set `SQLMESH_PREVIEW_COLUMNS` to a comma-separated column allowlist, or pass `columns` per call. Unmasked values require the explicit `SQLMESH_ALLOW_UNMASKED_PREVIEW=true` opt-in and every preview is audit logged. `evaluate_model` runs a query on the warehouse: the row cap bounds what is returned, not what is scanned. It refuses models that are not SQL or that have pre- or post-statements.
 

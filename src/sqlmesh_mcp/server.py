@@ -6,7 +6,9 @@ server state, or warehouse data.
 
 from __future__ import annotations
 
+import collections
 import concurrent.futures
+import contextlib
 import contextvars
 import datetime
 import functools
@@ -30,19 +32,21 @@ from dataveil.core.profile import profile_table
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
+from sqlglot.errors import SqlglotError
 from sqlmesh.core.lineage import column_dependencies
 from sqlmesh.core.snapshot.definition import merge_intervals
 from sqlmesh.utils.date import now_timestamp, yesterday_ds
 from sqlmesh.utils.errors import SQLMeshError
 
-from .context import ProjectNotConfiguredError, get_context
+from .context import ProjectNotConfiguredError, get_context, load_project
 
 server = MCPServer("sqlmesh-mcp")
 
 # Plans previewed via `plan` are cached here so `apply_plan` can apply exactly
 # what was shown, keyed by Plan.plan_id. Plan objects aren't JSON-serializable
 # and re-running plan() at apply time could compute something different if the
-# project changed in between preview and apply.
+# project changed in between preview and apply, so apply_plan refuses a plan whose
+# project files have changed since.
 _PLAN_CACHE: dict[str, dict[str, Any]] = {}
 
 # Cleansing plans registered via register_cleansing_plan, pending approval --
@@ -53,8 +57,19 @@ _PLAN_REGISTRY = PlanRegistry()
 _APPROVAL_LOCK = threading.Lock()
 
 _JOB_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+# Jobs that change data get one worker, so they stay queued (and cancellable)
+# instead of occupying the workers that plan previews need.
+_CHANGE_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+# Held by anything that changes the warehouse or project files. It covers this
+# server process only, not other servers or a SQLMesh CLI on the same project.
+_CHANGE_LOCK = threading.Lock()
+_IN_CHANGE_JOB: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "sqlmesh_mcp_in_change_job", default=False
+)
 _JOB_LOCK = threading.Lock()
 _JOBS: dict[str, dict[str, Any]] = {}
+# Finished jobs keep their results in memory, so only the newest are kept.
+MAX_FINISHED_JOBS = 100
 _AUTH_CONTEXT: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
     "sqlmesh_mcp_auth_context", default=None
 )
@@ -80,6 +95,20 @@ def _require_scope(scope: str) -> None:
     context = _AUTH_CONTEXT.get()
     if context is not None and scope not in context["scopes"]:
         raise ToolError(f"Authenticated client {context['client_id']!r} lacks scope {scope!r}.")
+
+
+@contextlib.contextmanager
+def _exclusive_change():
+    """Allow one change at a time. Direct calls fail fast; background jobs wait."""
+    if not _CHANGE_LOCK.acquire(blocking=_IN_CHANGE_JOB.get()):
+        raise ToolError(
+            "Another change is already running on this server. Nothing was changed by this "
+            "call. Try again when it finishes, or use start_run to queue a run."
+        )
+    try:
+        yield
+    finally:
+        _CHANGE_LOCK.release()
 
 
 def _auth_clients() -> dict[str, dict[str, Any]]:
@@ -164,25 +193,34 @@ def _run_job(job_id: str, operation: Any) -> None:
             )
 
 
-def _submit_job(kind: str, operation: Any) -> str:
+def _submit_job(kind: str, operation: Any, changes_data: bool = False) -> str:
     job_id = str(uuid.uuid4())
     auth_context = _AUTH_CONTEXT.get()
 
     def operation_with_identity() -> Any:
         token = _AUTH_CONTEXT.set(auth_context)
+        job_token = _IN_CHANGE_JOB.set(changes_data)
         try:
             return operation()
         finally:
+            _IN_CHANGE_JOB.reset(job_token)
             _AUTH_CONTEXT.reset(token)
 
     with _JOB_LOCK:
+        finished = [job for job in _JOBS.values() if "finished_at" in job]
+        finished.sort(key=lambda job: job["finished_at"], reverse=True)
+        for job in finished[MAX_FINISHED_JOBS:]:
+            del _JOBS[job["job_id"]]
         _JOBS[job_id] = {
             "job_id": job_id,
             "kind": kind,
             "status": "queued",
             "created_at": time.time(),
         }
-        future = _JOB_EXECUTOR.submit(_run_job, job_id, operation_with_identity)
+        if auth_context is not None:
+            _JOBS[job_id]["client_id"] = auth_context["client_id"]
+        executor = _CHANGE_EXECUTOR if changes_data else _JOB_EXECUTOR
+        future = executor.submit(_run_job, job_id, operation_with_identity)
         _JOBS[job_id]["future"] = future
     return job_id
 
@@ -355,6 +393,7 @@ def _translate_errors(fn):
             return fn(*args, **kwargs)
         except (
             SQLMeshError,
+            SqlglotError,
             PlanValidationError,
             ExecutionError,
             ProjectNotConfiguredError,
@@ -364,6 +403,14 @@ def _translate_errors(fn):
             raise ToolError(str(e)) from e
 
     return wrapper
+
+
+def _page(items: list, limit: int | None, offset: int = 0) -> list:
+    if limit is not None and limit < 1:
+        raise ToolError("limit must be a positive integer.")
+    if offset < 0:
+        raise ToolError("offset must not be negative.")
+    return items[offset : None if limit is None else offset + limit]
 
 
 def _snapshot_model_name(snapshot_id: Any) -> str:
@@ -388,10 +435,40 @@ def _model_summary(model: Any) -> dict:
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=True))
 @_translate_errors
-def list_models() -> list[dict]:
-    """List every model in the SQLMesh project with its kind, columns, owner, and description."""
-    ctx = get_context()
-    return [_model_summary(m) for m in ctx.models.values()]
+def list_models(
+    search: str | None = None,
+    kind: str | None = None,
+    tag: str | None = None,
+    owner: str | None = None,
+    limit: int | None = None,
+    offset: int = 0,
+    include_columns: bool = True,
+) -> list[dict]:
+    """List models in the SQLMesh project with their kind, columns, owner, and description.
+
+    Returns every model by default, which is very large for a big project. Call
+    project_overview first; above about 100 models, narrow the list with
+    search (matches name or description), kind, tag, or owner, set
+    include_columns=false, and page with limit and offset. Paged results are sorted
+    by name, and a page shorter than limit is the last one.
+    """
+    models = list(get_context().models.values())
+    if search:
+        needle = search.lower()
+        models = [m for m in models if needle in f"{m.name}\n{m.description or ''}".lower()]
+    if kind:
+        models = [m for m in models if m.kind.name.value.lower() == kind.lower()]
+    if tag:
+        models = [m for m in models if tag in (m.tags or [])]
+    if owner:
+        models = [m for m in models if m.owner == owner]
+    if limit is not None or offset:
+        models.sort(key=lambda m: m.name)
+    summaries = [_model_summary(m) for m in _page(models, limit, offset)]
+    if not include_columns:
+        for summary in summaries:
+            del summary["columns"]
+    return summaries
 
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=True))
@@ -656,9 +733,7 @@ def model_freshness(model_name: str, environment: str = "prod") -> dict:
     _env, table_info = _deployed_snapshot(ctx, model, environment)
     if table_info is None:
         return result
-    snapshot = ctx.state_reader.get_snapshots([table_info.snapshot_id]).get(
-        table_info.snapshot_id
-    )
+    snapshot = ctx.state_reader.get_snapshots([table_info.snapshot_id]).get(table_info.snapshot_id)
     intervals = list(snapshot.intervals) if snapshot else []
     result["deployed"] = True
     result["interval_count"] = len(intervals)
@@ -688,6 +763,8 @@ def list_missing_intervals(
     model_name: str | None = None,
     start: str | None = None,
     end: str | None = None,
+    limit: int | None = None,
+    offset: int = 0,
 ) -> dict:
     """List intervals an environment has not processed yet, without running anything.
 
@@ -695,6 +772,9 @@ def list_missing_intervals(
     individual intervals; `ranges` merges adjacent ones (`until` is exclusive),
     up to 50 per model, and `range_count` is the full number. Signals are not
     evaluated, so an interval listed here may still be waiting on one.
+
+    `model_count` is the number of models with something missing. On a large
+    project, page through them with limit and offset.
     """
     _check_environment(environment)
     ctx = get_context()
@@ -721,22 +801,29 @@ def list_missing_intervals(
     return {
         "environment": environment,
         "up_to_date": not models,
-        "models": sorted(models, key=lambda entry: entry["model"]),
+        "model_count": len(models),
+        "models": _page(sorted(models, key=lambda entry: entry["model"]), limit, offset),
     }
 
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=True))
 @_translate_errors
-def lint_models(model_name: str | None = None) -> dict:
+def lint_models(model_name: str | None = None, limit: int | None = None, offset: int = 0) -> dict:
     """Run the project's configured SQLMesh linter rules and return violations.
 
     `passed` is false only for error-level violations; warnings are listed too.
     When `linter_enabled` is false nothing was checked and `passed` is null.
+    `violation_count` is the full number; page through them with limit and offset.
     """
     ctx = get_context()
     fqn = ctx.get_model(model_name, raise_if_missing=True).fqn if model_name else None
     if not ctx.config.linter.enabled:
-        return {"linter_enabled": False, "passed": None, "violations": []}
+        return {
+            "linter_enabled": False,
+            "passed": None,
+            "violation_count": 0,
+            "violations": [],
+        }
     # Lint everything and filter: naming models can make SQLMesh reload the
     # shared cached context with only those models in it.
     violations = [
@@ -753,7 +840,10 @@ def lint_models(model_name: str | None = None) -> dict:
     return {
         "linter_enabled": True,
         "passed": all(violation["level"] != "error" for violation in violations),
-        "violations": sorted(violations, key=lambda entry: (entry["model"], entry["rule"])),
+        "violation_count": len(violations),
+        "violations": _page(
+            sorted(violations, key=lambda entry: (entry["model"], entry["rule"])), limit, offset
+        ),
     }
 
 
@@ -765,9 +855,7 @@ def get_model_dependencies(model_name: str) -> dict:
     model = ctx.get_model(model_name, raise_if_missing=True)
     upstream = sorted(str(sqlglot.exp.to_table(name)) for name in model.depends_on)
     downstream = sorted(
-        other.name
-        for other in ctx.models.values()
-        if model.name in {str(sqlglot.exp.to_table(name)) for name in other.depends_on}
+        other.name for other in ctx.models.values() if model.fqn in other.depends_on
     )
     return {"model": model.name, "upstream": upstream, "downstream": downstream}
 
@@ -885,6 +973,55 @@ def server_info() -> dict:
     }
 
 
+MAX_OVERVIEW_GROUPS = 50
+
+
+def _count_groups(values: Any) -> dict:
+    """Count values, largest group first, without letting the list grow unbounded."""
+    counts = collections.Counter(values)
+    ordered = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    return {"distinct": len(counts), "counts": dict(ordered[:MAX_OVERVIEW_GROUPS])}
+
+
+@server.tool(annotations=ToolAnnotations(read_only_hint=True))
+@_translate_errors
+def project_overview(top: int = 10) -> dict:
+    """Summarize the whole project in one small response. Start here on a large project.
+
+    Counts models by kind, schema, owner, and tag (the 50 largest groups of each;
+    `distinct` is the full number), and lists the `top` models that the most other
+    models depend on, directly or indirectly.
+    """
+    if not 1 <= top <= 50:
+        raise ToolError("top must be between 1 and 50.")
+    ctx = get_context()
+    models = list(ctx.models.values())
+    parents, children = _dependency_graph(ctx)
+    downstream = {fqn: len(_reachable(children, fqn)) for fqn in children}
+    most_used = sorted(
+        (fqn for fqn in children if children[fqn]),
+        key=lambda fqn: (-downstream[fqn], -len(children[fqn]), ctx.models[fqn].name),
+    )
+    return {
+        "model_count": len(models),
+        "by_kind": _count_groups(m.kind.name.value for m in models),
+        "by_schema": _count_groups(sqlglot.exp.to_table(m.fqn).db for m in models),
+        "by_owner": _count_groups(m.owner for m in models if m.owner),
+        "without_owner": sum(1 for m in models if not m.owner),
+        "by_tag": _count_groups(tag for m in models for tag in (m.tags or [])),
+        "without_upstream_models": sum(1 for fqn in parents if not parents[fqn]),
+        "without_downstream_models": sum(1 for fqn in children if not children[fqn]),
+        "most_depended_on": [
+            {
+                "model": ctx.models[fqn].name,
+                "direct_downstream": len(children[fqn]),
+                "total_downstream": downstream[fqn],
+            }
+            for fqn in most_used[:top]
+        ],
+    }
+
+
 @server.tool(annotations=ToolAnnotations(read_only_hint=True))
 @_translate_errors
 def start_plan(environment: str | None = None, select_models: list[str] | None = None) -> dict:
@@ -911,6 +1048,7 @@ def start_run(
     job_id = _submit_job(
         "run",
         lambda: run(environment=environment, confirm=True, start=start, end=end),
+        changes_data=True,
     )
     return {"job_id": job_id, "kind": "run", "status": "queued"}
 
@@ -920,6 +1058,35 @@ def start_run(
 def get_job_status(job_id: str) -> dict:
     """Return the current status and result of an asynchronous plan or run."""
     return _job_snapshot(job_id)
+
+
+@server.tool(annotations=ToolAnnotations(read_only_hint=True))
+@_translate_errors
+def list_jobs(status: str | None = None, limit: int = 20) -> dict:
+    """List background plan and run jobs, newest first, without their results.
+
+    Use get_job_status for a job's result. `status` filters by queued, running,
+    completed, failed, or cancelled. The server keeps the last 100 finished jobs
+    and forgets all jobs on restart. With per-client tokens, a client sees only
+    its own jobs unless it has the operate scope.
+    """
+    statuses = ("queued", "running", "completed", "failed", "cancelled")
+    if status is not None and status not in statuses:
+        raise ToolError(f"status must be one of: {', '.join(statuses)}.")
+    auth = _AUTH_CONTEXT.get()
+    with _JOB_LOCK:
+        jobs = [
+            {key: value for key, value in job.items() if key not in ("future", "result", "error")}
+            for job in _JOBS.values()
+            if (status is None or job["status"] == status)
+            and (
+                auth is None
+                or "operate" in auth["scopes"]
+                or job.get("client_id") == auth["client_id"]
+            )
+        ]
+    jobs.sort(key=lambda job: job["created_at"], reverse=True)
+    return {"job_count": len(jobs), "jobs": _page(jobs, limit)}
 
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False))
@@ -932,21 +1099,36 @@ def cancel_job(job_id: str) -> dict:
         job = _JOBS.get(job_id)
         if job is None:
             raise ToolError(f"No job with id {job_id!r}.")
-        if job["status"] != "queued":
-            return _job_snapshot(job_id)
-        cancelled = job["future"].cancel()
-        if cancelled:
+        # _job_snapshot takes _JOB_LOCK too, so it must only run after this block.
+        if job["status"] == "queued" and job["future"].cancel():
             job["status"] = "cancelled"
             job["finished_at"] = time.time()
     return _job_snapshot(job_id)
 
 
-def _dependency_names(model: Any) -> set[str]:
-    names = set()
-    for dependency in model.depends_on:
-        table = sqlglot.exp.to_table(dependency)
-        names.add(f"{table.db}.{table.name}" if table.db else table.name)
-    return names
+def _dependency_graph(ctx: Any) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    """Return (parents, children) between project models, keyed by fully qualified name.
+
+    Model names can't be used as keys: a project may refer to the same model with
+    or without its catalog.
+    """
+    parents = {fqn: set(model.depends_on) & ctx.models.keys() for fqn, model in ctx.models.items()}
+    children: dict[str, set[str]] = {fqn: set() for fqn in parents}
+    for fqn, dependencies in parents.items():
+        for dependency in dependencies:
+            children[dependency].add(fqn)
+    return parents, children
+
+
+def _reachable(edges: dict[str, set[str]], start: str) -> set[str]:
+    """Every model reachable from start, not counting start itself."""
+    found: set[str] = set()
+    frontier = [start]
+    while frontier:
+        new = edges.get(frontier.pop(), set()) - found
+        found |= new
+        frontier.extend(new)
+    return found - {start}
 
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=True))
@@ -954,28 +1136,12 @@ def _dependency_names(model: Any) -> set[str]:
 def model_impact(model_name: str) -> dict:
     """Return all transitive upstream and downstream models affected by a change."""
     ctx = get_context()
-    ctx.get_model(model_name, raise_if_missing=True)
-    models = {model.name: model for model in ctx.models.values()}
-    upstream: set[str] = set()
-    frontier = [model_name]
-    while frontier:
-        current = frontier.pop()
-        for dependency in _dependency_names(models[current]):
-            if dependency in models and dependency not in upstream:
-                upstream.add(dependency)
-                frontier.append(dependency)
-    downstream: set[str] = set()
-    frontier = [model_name]
-    while frontier:
-        current = frontier.pop()
-        for name, model in models.items():
-            if current in _dependency_names(model) and name not in downstream:
-                downstream.add(name)
-                frontier.append(name)
+    model = ctx.get_model(model_name, raise_if_missing=True)
+    parents, children = _dependency_graph(ctx)
     return {
         "model": model_name,
-        "upstream": sorted(upstream),
-        "downstream": sorted(downstream - {model_name}),
+        "upstream": sorted(ctx.models[fqn].name for fqn in _reachable(parents, model.fqn)),
+        "downstream": sorted(ctx.models[fqn].name for fqn in _reachable(children, model.fqn)),
     }
 
 
@@ -1015,31 +1181,74 @@ def audit_history(limit: int = 20) -> list[dict]:
     return [event.to_dict() for event in _audit_log().read_all()[-limit:]]
 
 
+MAX_REPORTED_CHANGES = 50
+
+
+def _plan_risk(ctx: Any, p: Any) -> dict:
+    _parents, children = _dependency_graph(ctx)
+    changes = []
+    indirect = 0
+    for name, (new, _old) in p.context_diff.modified_snapshots.items():
+        if not p.context_diff.directly_modified(name) and not p.context_diff.metadata_updated(name):
+            indirect += 1
+            continue
+        category = new.change_category
+        changes.append(
+            {
+                "model": new.node.name,
+                "category": category.name.lower() if category else "uncategorized",
+                "downstream_models": len(_reachable(children, name)),
+            }
+        )
+    # An uncategorized change has unknown impact, so it ranks with the breaking ones.
+    severity = {"breaking": 0, "uncategorized": 0, "non_breaking": 1, "forward_only": 2}
+    changes.sort(
+        key=lambda c: (severity.get(c["category"], 3), -c["downstream_models"], c["model"])
+    )
+    return {
+        "has_breaking_changes": any(c["category"] == "breaking" for c in changes),
+        "change_count": len(changes),
+        "changes": changes[:MAX_REPORTED_CHANGES],
+        "indirectly_modified_count": indirect,
+    }
+
+
 @server.tool(annotations=ToolAnnotations(read_only_hint=True))
 @_translate_errors
 def plan(environment: str | None = None, select_models: list[str] | None = None) -> dict:
     """Preview what a plan against an environment would change. Does not apply anything.
 
     Returns a plan_id -- pass it to apply_plan to actually apply this exact plan.
+
+    `changes` covers the models edited directly, riskiest first: SQLMesh's own
+    category for the change (breaking, non_breaking, forward_only, metadata, or
+    uncategorized) and how many project models are downstream of it. It lists at
+    most 50; `change_count` is the full number. `indirectly_modified_count` is how
+    many other models change only because something upstream did.
     """
     _require_mutation_environment(environment)
-    ctx = get_context()
+    ctx, project_version = load_project()
     p = ctx.plan(
         environment=environment,
         select_models=select_models,
         no_prompts=True,
         auto_apply=False,
     )
+    for plan_id, entry in list(_PLAN_CACHE.items()):
+        if time.time() - entry["created_at"] > _plan_ttl_seconds():
+            _PLAN_CACHE.pop(plan_id, None)
     if len(_PLAN_CACHE) >= _plan_cache_limit():
         oldest_plan_id = min(_PLAN_CACHE, key=lambda plan_id: _PLAN_CACHE[plan_id]["created_at"])
         del _PLAN_CACHE[oldest_plan_id]
     _PLAN_CACHE[p.plan_id] = {
         "plan": p,
         "created_at": time.time(),
+        "project_version": project_version,
         "project_path": str(Path(os.environ.get("SQLMESH_PROJECT_PATH", ".")).resolve()),
         "environment": p.environment_naming_info.name,
     }
     diff = p.context_diff
+    risk = _plan_risk(ctx, p)
     return {
         "plan_id": p.plan_id,
         "environment": p.environment_naming_info.name,
@@ -1048,6 +1257,7 @@ def plan(environment: str | None = None, select_models: list[str] | None = None)
         "added_models": sorted(_snapshot_model_name(s) for s in diff.added),
         "removed_models": sorted(_snapshot_model_name(s) for s in diff.removed_snapshots),
         "modified_models": sorted(diff.modified_snapshots),
+        **risk,
     }
 
 
@@ -1078,20 +1288,102 @@ def apply_plan(plan_id: str, confirm: bool = False) -> dict:
     if entry["project_path"] != current_project:
         raise ToolError("Cached plan belongs to a different SQLMESH_PROJECT_PATH.")
     _require_mutation_environment(entry["environment"])
-    p = entry["plan"]
-    ctx = get_context()
-    ctx.apply(p)
-    del _PLAN_CACHE[plan_id]
+    with _exclusive_change():
+        ctx, project_version = load_project()
+        if entry["project_version"] != project_version:
+            _PLAN_CACHE.pop(plan_id, None)
+            raise ToolError(
+                f"Project files changed after plan {plan_id!r} was previewed. "
+                "Call plan() again and review the new preview."
+            )
+        ctx.apply(entry["plan"])
+        _PLAN_CACHE.pop(plan_id, None)
     return {"applied": True, "plan_id": plan_id}
+
+
+MAX_LINEAGE_DEPTH = 50
+MAX_LINEAGE_COLUMNS = 500
+
+
+def _trace_column(ctx: Any, root: Any, column: str, depth: int) -> dict:
+    def display(fqn: str) -> str:
+        if fqn in ctx.models:
+            return ctx.models[fqn].name
+        return ".".join(part.name for part in sqlglot.exp.to_table(fqn).parts)
+
+    seen = {(root.fqn, column)}
+    queue = collections.deque([(root.fqn, column, 0)])
+    columns = []
+    truncated = False
+    while queue:
+        fqn, name, level = queue.popleft()
+        model = ctx.models.get(fqn)
+        parents: list[tuple[str, str]] = []
+        stopped = None
+        if model is None or model.kind.is_external:
+            stopped = "not_in_project"
+        elif not model.is_sql:
+            stopped = "not_sql"
+        elif level == depth:
+            stopped = "depth_limit"
+        else:
+            try:
+                found = column_dependencies(ctx, fqn, name)
+            except (SQLMeshError, SqlglotError, ValueError):
+                if level == 0:
+                    raise  # The caller's own column is wrong; say so.
+                stopped = "could_not_trace"
+            else:
+                parents = sorted((parent, c) for parent, names in found.items() for c in names)
+                stopped = None if parents else "source"
+        columns.append(
+            {
+                "model": display(fqn),
+                "column": name,
+                "level": level,
+                "depends_on": [{"model": display(m), "column": c} for m, c in parents],
+                "stopped_because": stopped,
+            }
+        )
+        for parent in parents:
+            if parent in seen:
+                continue
+            if len(seen) >= MAX_LINEAGE_COLUMNS:
+                truncated = True
+                continue
+            seen.add(parent)
+            queue.append((*parent, level + 1))
+    return {
+        "model": root.name,
+        "column": column,
+        "depth": depth,
+        "columns": columns,
+        "truncated": truncated,
+    }
 
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=True))
 @_translate_errors
-def lineage(model_name: str, column: str) -> dict:
-    """Column-level lineage: which upstream models/columns does this column depend on."""
+def lineage(model_name: str, column: str, depth: int | None = None) -> dict:
+    """Column-level lineage: which upstream models/columns does this column depend on.
+
+    Without `depth`, returns only the direct parents, as {model: [columns]}.
+
+    With `depth` (1 to 50), follows the column back through that many models and
+    returns `columns`: each column reached, how many steps away it is (`level`),
+    and the columns it comes from (`depends_on`). `stopped_because` is null for a
+    column that was traced, and otherwise says why tracing ended there: "source"
+    (no upstream columns), "not_in_project", "not_sql" (e.g. Python or seed
+    models), "depth_limit", or "could_not_trace". `truncated` is true if the
+    result hit the 500 column limit.
+    """
     ctx = get_context()
-    deps = column_dependencies(ctx, model_name, column)
-    return {k: sorted(v) for k, v in deps.items()}
+    if depth is None:
+        deps = column_dependencies(ctx, model_name, column)
+        return {k: sorted(v) for k, v in deps.items()}
+    if not 1 <= depth <= MAX_LINEAGE_DEPTH:
+        raise ToolError(f"depth must be between 1 and {MAX_LINEAGE_DEPTH}.")
+    return _trace_column(ctx, ctx.get_model(model_name, raise_if_missing=True), column, depth)
 
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=True))
@@ -1302,8 +1594,9 @@ def format(
     if not check:
         _require_scope("write")
         _require_writable()
-    ctx = get_context()
-    formatted = ctx.format(check=check, paths=tuple(paths) if paths else None)
+    with contextlib.nullcontext() if check else _exclusive_change():
+        ctx = get_context()
+        formatted = ctx.format(check=check, paths=tuple(paths) if paths else None)
     return {
         "check": check,
         "formatted": not check,
@@ -1333,8 +1626,8 @@ def run(
             "Refusing to run without confirm=true -- this changes real data "
             "in the target warehouse."
         )
-    ctx = get_context()
-    status = ctx.run(environment=environment, start=start, end=end)
+    with _exclusive_change():
+        status = get_context().run(environment=environment, start=start, end=end)
     return {"status": status.name, "environment": environment}
 
 
@@ -1488,15 +1781,17 @@ def apply_cleansing_plan(
             raise ToolError(
                 f"plan {plan_id!r} was registered for {pending.table!r}, not {model_name!r}"
             )
-        results = execute_approved_plan(adapter, _PLAN_REGISTRY, plan_id, confirm=True)
-        _PLAN_REGISTRY.discard(plan_id)
-        _persist_approvals()
+        with _exclusive_change():
+            results = execute_approved_plan(adapter, _PLAN_REGISTRY, plan_id, confirm=True)
+            _PLAN_REGISTRY.discard(plan_id)
+            _persist_approvals()
     else:
         if plan is None:
             raise ToolError(
                 "apply_cleansing_plan requires 'plan' (DATAVEIL_REQUIRE_PLAN_APPROVAL is not set)"
             )
-        results = execute_plan(adapter, model_name, plan, confirm=True)
+        with _exclusive_change():
+            results = execute_plan(adapter, model_name, plan, confirm=True)
 
     _record_audit(
         "execute_plan",

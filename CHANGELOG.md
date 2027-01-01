@@ -3,6 +3,47 @@
 All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.4.2] - Unreleased
+
+### Added
+
+- `list_models` accepts `search`, `kind`, `tag`, `owner`, `limit`, `offset`,
+  and `include_columns`, so agents can work with large projects in small
+  responses. Without arguments it still returns every model.
+- `project_overview` summarizes a project in one small response: model counts
+  by kind, schema, owner, and tag, and the most depended-on models.
+- `lineage` accepts `depth`, to follow a column back through several models and
+  say why tracing stopped.
+- `plan` returns `has_breaking_changes`, `changes` (each edited model's SQLMesh
+  change category and downstream model count), and `indirectly_modified_count`.
+- `list_missing_intervals` and `lint_models` accept `limit` and `offset`, and
+  return the full count.
+- `list_jobs` lists background jobs. With per-client tokens, a client sees only
+  its own jobs unless it has the `operate` scope.
+
+### Changed
+
+- Only one change runs at a time per server process, across `apply_plan`,
+  `run`, `start_run`, `apply_cleansing_plan`, and `format` with `check=false`.
+  A direct call is refused while another change is running; `start_run` jobs
+  queue, and can be cancelled until they start.
+- `apply_plan` refuses a plan if project files changed after it was previewed.
+- Only the last 100 finished jobs are kept in memory.
+- `model_impact` indexes dependencies once instead of rescanning every model
+  at each step.
+
+### Fixed
+
+- Edited, added, and deleted project files are picked up by the next call.
+  Previously the server kept using the files it read at startup, so `plan`
+  could report no changes after an edit.
+- `cancel_job` no longer hangs, blocking every later job call, when the job is
+  already running or finished.
+- `get_model_dependencies` returns downstream models. The list was always empty.
+- `model_impact` follows dependencies between catalogs.
+- `lineage` names an unknown column instead of returning a generic error.
+- Expired plan previews are released from memory.
+
 ## [0.4.1] - 2026-12-27
 
 ### Added
