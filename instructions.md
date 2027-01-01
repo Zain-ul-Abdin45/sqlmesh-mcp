@@ -106,7 +106,7 @@ Do not run `sqlmesh-mcp --help`: the default stdio MCP server waits for an
 MCP client connection and does not implement a command-line help mode.
 
 Run this verification step only after the matching version has been published.
-The currently published versions are `0.1.0`, `0.2.0`, `0.3.0`, `0.4.0`, and `0.4.1`.
+The currently published versions are `0.1.0`, `0.2.0`, `0.3.0`, `0.4.0`, `0.4.1`, and `0.4.2`.
 
 Also verify the package page, version, files, and release metadata on PyPI:
 
